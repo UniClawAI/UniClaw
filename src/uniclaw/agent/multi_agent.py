@@ -1922,9 +1922,7 @@ class MultiAgent:
                         if task.cancel_event.is_set():
                             # 中断导致的失败: 不再 fallback, 也不必提示模型错误
                             task.status = AgentStatus.CANCELLED
-                            await self.send_event_to_user(
-                                InterruptedEvent(), config
-                            )
+                            await self.send_event_to_user(InterruptedEvent(), config)
                             break
                         if i < len(model_list) - 1:
                             # 还有 fallback 模型,通知用户并继续
@@ -1994,6 +1992,9 @@ class MultiAgent:
                 except asyncio.CancelledError:
                     pass
             compact_task = None
+            # 中断退出前先把排队消息处理掉, 见方法文档
+            if await self._drain_queued_after_cancel(task, config):
+                continue
             # ── goal check: 独立 judge 评估目标是否达成 ──
             goal_mgr = task.goal_manager
             if (
@@ -2051,3 +2052,41 @@ class MultiAgent:
 
         await self._run_cleanup(task, config)
         return
+
+    async def _drain_queued_after_cancel(
+        self, task: AgentTask, config: AppConfig
+    ) -> bool:
+        """被中断退出前,把用户队列里排队的消息并入本回合继续处理。
+
+        用户按停止的同时又发了新消息时, 消息会在 future 收尾前入队。直接退出
+        会让它滞留 —— 主 agent 回合结束后就没有消费者了(WebUI 已发 EndEvent、
+        bridge 已退出), 消息既得不到回复, 前端"等待中"提示也永远消不掉; 要等
+        下一条新消息触发 start_agent 时才被 drain, 还会排在新消息之后, 顺序全乱。
+
+        只处理 CANCELLED 这一种边界: provider 全部失败(resp 为 None 但状态仍是
+        RUNNING)时不能消费队列, 否则排队消息会被丢进一次注定失败的请求里。
+        子代理也不适用: 其 _run_proc 循环自己接下一轮, 关闭时排队消息应丢弃。
+
+        Args:
+            task: 当前 agent 任务。
+            config: 应用配置。
+
+        Returns:
+            bool: True 表示已消费到需要 LLM 处理的用户文本, 调用方应继续本回合。
+        """
+        if (
+            task.status != AgentStatus.CANCELLED
+            or config.is_sub
+            or task.user_queue.empty()
+        ):
+            return False
+        content = await task.drain_user_queue(self, config)
+        if content:
+            task.status = AgentStatus.RUNNING
+            await info("检测到中断期间排队中的用户消息, 继续处理。", config)
+            return True
+        # 队列里只有 shell/斜杠命令等(已就地执行完, 无需 LLM 介入): 保持中断
+        # 状态退出。drain 会清 cancel_event, 这里补回去, 否则后面 goal/overseer
+        # 检查会误判为"未被中断"而继续续跑。
+        task.cancel_event.set()
+        return False

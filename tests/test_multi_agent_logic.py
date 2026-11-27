@@ -21,6 +21,7 @@ from uniclaw.agent.multi_agent import (
     DEDUP_TOOLS,
     DEDUP_MIN_CHARS,
 )
+from uniclaw.agent import AgentStatus
 from uniclaw.utils.message import MessageRole
 
 
@@ -463,3 +464,71 @@ class TestCheckInfiniteLoop:
         call = _tool_call("Read", file_path="/tmp/new.txt")
         result = await self._run(agent, task, config, [call], recent)
         assert result is False
+
+
+class TestDrainQueuedAfterCancel:
+    """中断退出边界: 队列里还排着用户消息时不能直接结束, 否则消息滞留、
+    前端"等待中"提示永远消不掉, 下条新消息触发时还会乱序。"""
+
+    def _make(self, *, cancelled: bool = True, is_sub: bool = False):
+        from uniclaw.agent.multi_agent import MultiAgent
+
+        agent = MultiAgent.get_instance()
+        task = MagicMock()
+        task.status = AgentStatus.CANCELLED if cancelled else AgentStatus.RUNNING
+        task.user_queue = asyncio.Queue()
+        task.cancel_event = asyncio.Event()
+        if cancelled:
+            task.cancel_event.set()
+        task.drain_user_queue = AsyncMock(return_value="")
+        config = MagicMock()
+        config.is_sub = is_sub
+        return agent, task, config
+
+    @pytest.mark.asyncio
+    async def test_not_cancelled_skips(self):
+        """未中断(如 provider 全失败)不消费队列 —— 否则消息会丢进必败请求。"""
+        agent, task, config = self._make(cancelled=False)
+        task.user_queue.put_nowait("hello")
+
+        assert await agent._drain_queued_after_cancel(task, config) is False
+        task.drain_user_queue.assert_not_awaited()
+        assert task.user_queue.qsize() == 1
+
+    @pytest.mark.asyncio
+    async def test_sub_agent_skips(self):
+        """子代理不适用: _run_proc 自己接下一轮。"""
+        agent, task, config = self._make(is_sub=True)
+        task.user_queue.put_nowait("hello")
+
+        assert await agent._drain_queued_after_cancel(task, config) is False
+        task.drain_user_queue.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_empty_queue_skips(self):
+        agent, task, config = self._make()
+
+        assert await agent._drain_queued_after_cancel(task, config) is False
+        task.drain_user_queue.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_user_text_resumes_turn(self):
+        """有需要 LLM 处理的用户文本 → 复位状态并继续本回合。"""
+        agent, task, config = self._make()
+        task.user_queue.put_nowait("再来一次")
+        task.drain_user_queue = AsyncMock(return_value="再来一次")
+
+        assert await agent._drain_queued_after_cancel(task, config) is True
+        assert task.status == AgentStatus.RUNNING
+
+    @pytest.mark.asyncio
+    async def test_only_side_effect_commands_keep_cancelled(self):
+        """只有 shell/斜杠命令(已就地执行)时保持中断退出, 并补回 cancel_event —
+        否则后续 goal/overseer 检查会误判为未中断而继续续跑。"""
+        agent, task, config = self._make()
+        task.user_queue.put_nowait("!dir")
+        task.drain_user_queue = AsyncMock(return_value="")
+
+        assert await agent._drain_queued_after_cancel(task, config) is False
+        assert task.status == AgentStatus.CANCELLED
+        assert task.cancel_event.is_set()
