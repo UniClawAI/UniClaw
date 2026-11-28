@@ -2437,6 +2437,17 @@ MCP 配置存储在 `~/.UniClaw/mcp.json`：
 }
 ```
 
+### 桥接工具
+
+若 MCP 服务器提供 `resources`(数据资源)或 `prompts`(提示词模板),UniClaw 会自动为它生成对应的桥接工具:
+
+- `{server}_list_resources` / `{server}_read_resource`
+- `{server}_list_prompts` / `{server}_get_prompt`
+
+**连接时并行探测,有内容才生成**:探测服务器的 `list_resources` / `list_prompts`,只有能列出条目的类别才生成对应桥接工具(资源模板也算作资源)。这比按 capabilities 声明判断更准 —— 某些服务器(如 tavily)声明了这两项能力但实际都是空的,按声明生成会得到一批永远返回"无内容"的无效工具。
+
+探测有 5 秒超时,超时视为无内容,不会拖慢启动。
+
 ### 认证配置
 
 HTTP 类协议通过 `headers` 传递认证信息：

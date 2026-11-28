@@ -25,8 +25,8 @@ from uniclaw.tools.mcp import (
     _format_read_result,
     _format_resources_list,
     _make_bridge_tools,
+    _probe_bridge_kinds,
     _run_bridge_op,
-    _session_probes_capability,
 )
 
 
@@ -135,59 +135,70 @@ def _patch_connect_and_session(session):
 
 
 class TestCapabilityProbe:
-    async def test_declared_caps_generate_bridges(self):
-        """capabilities 声明 resources/prompts → 生成 4 个桥接工具。"""
-        s = _FakeSession(None, None)
-        _set_caps(s)  # resources=SimpleNamespace()? 见下
+    async def test_declared_but_empty_generates_nothing(self):
+        """capabilities 声明了但列表为空 → 不生成桥接工具。
 
-        # resources 能力用一个非 None 对象表示"已声明"。
-        # mcp 的 ServerCapabilities.resources 是 ResourcesCapability 或 None。
-        s._caps = SimpleNamespace(
-            resources=SimpleNamespace(subscribe=False),  # 非 None = 已声明
-            prompts=SimpleNamespace(),  # 非 None = 已声明
-        )
-        s.list_resources = AsyncMock(
-            return_value=SimpleNamespace(resources=[], resourceTemplates=[])
-        )
+        实测 tavily 就是这种情况:声明了 resources/prompts,两者皆空,
+        按声明生成会得到 4 个永远返回"无内容"的废工具。
+        """
+        s = _FakeSession(None, None)
+        _set_caps(s, SimpleNamespace(), SimpleNamespace())
+        s.list_resources = AsyncMock(return_value=SimpleNamespace(resources=[]))
+        s.list_resource_templates = AsyncMock(return_value=SimpleNamespace())
         s.list_prompts = AsyncMock(return_value=SimpleNamespace(prompts=[]))
 
         with _patch_connect_and_session(s):
             tools = await _discover_tools_async("srv", {})
 
-        names = {t.name for t in tools}
-        assert names == {
+        assert tools == []
+        # 缺省配置下确实探测了(与"强制关闭"不同)
+        s.list_resources.assert_awaited()
+        s.list_prompts.assert_awaited()
+
+    async def test_probe_generates_bridges_with_content(self):
+        """探测到真实内容 → 注册对应桥接工具。"""
+        s = _FakeSession(None, None)
+        _set_caps(s, None, None)
+        s.list_resources = AsyncMock(
+            return_value=SimpleNamespace(resources=[SimpleNamespace(uri="a://b")])
+        )
+        s.list_resource_templates = AsyncMock(return_value=SimpleNamespace())
+        s.list_prompts = AsyncMock(
+            return_value=SimpleNamespace(prompts=[SimpleNamespace(name="p1")])
+        )
+
+        with _patch_connect_and_session(s):
+            tools = await _discover_tools_async("srv", {})
+
+        assert {t.name for t in tools} == {
             "srv_list_resources",
             "srv_read_resource",
             "srv_list_prompts",
             "srv_get_prompt",
         }
-        # 已声明时不走探测:list_resources 在发现阶段不应被调用
-        # (桥接工具的调用是懒的,实际使用时才建连执行)
-        s.list_resources.assert_not_awaited()
 
-    async def test_undeclared_but_available_probed(self):
-        """capabilities 未声明但方法可用 → 探测后注册。"""
+    async def test_template_only_counts_as_resources(self):
+        """只有资源模板(无静态资源)也算有 resources。"""
         s = _FakeSession(None, None)
-        _set_caps(s, None, None)  # resources/prompts 均 None
-        s.list_resources = AsyncMock(
-            return_value=SimpleNamespace(resources=[], resourceTemplates=[])
+        _set_caps(s, None, None)
+        s.list_resources = AsyncMock(return_value=SimpleNamespace(resources=[]))
+        s.list_resource_templates = AsyncMock(
+            return_value=SimpleNamespace(
+                resource_templates=[SimpleNamespace(uriTemplate="city://{city}")]
+            )
         )
         s.list_prompts = AsyncMock(return_value=SimpleNamespace(prompts=[]))
 
         with _patch_connect_and_session(s):
             tools = await _discover_tools_async("srv", {})
 
-        names = {t.name for t in tools}
-        # 探测成功 → 注册桥接工具
-        assert "srv_list_resources" in names
-        assert "srv_read_resource" in names
-        assert "srv_list_prompts" in names
-        assert "srv_get_prompt" in names
-        s.list_resources.assert_awaited()
-        s.list_prompts.assert_awaited()
+        assert {t.name for t in tools} == {
+            "srv_list_resources",
+            "srv_read_resource",
+        }
 
-    async def test_undeclared_and_unavailable_skipped(self):
-        """capabilities 未声明且方法不可用 → 静默跳过,不注册。"""
+    async def test_unavailable_skipped(self):
+        """接口不可用(抛异常) → 静默跳过,不注册。"""
         s = _FakeSession(None, None)
         _set_caps(s, None, None)
 
@@ -200,16 +211,53 @@ class TestCapabilityProbe:
         with _patch_connect_and_session(s):
             tools = await _discover_tools_async("srv", {})
 
-        assert tools == []  # 无普通工具,桥接探测失败 → 全空
+        assert tools == []  # 无普通工具,探测失败 → 全空
 
-    async def test_probe_returns_bool(self):
-        """_session_probes_capability 按方法结果返回布尔。"""
+    async def test_only_nonempty_category_generated(self):
+        """只有 resources 有内容时,只生成 resources 桥接工具。"""
         s = _FakeSession(None, None)
-        s.list_resources = AsyncMock(return_value=object())
-        assert await _session_probes_capability(s, "resources") is True
+        _set_caps(s, SimpleNamespace(), SimpleNamespace())
+        s.list_resources = AsyncMock(
+            return_value=SimpleNamespace(resources=[SimpleNamespace(uri="a://b")])
+        )
+        s.list_resource_templates = AsyncMock(return_value=SimpleNamespace())
+        s.list_prompts = AsyncMock(return_value=SimpleNamespace(prompts=[]))
 
+        with _patch_connect_and_session(s):
+            tools = await _discover_tools_async("srv", {})
+
+        assert {t.name for t in tools} == {
+            "srv_list_resources",
+            "srv_read_resource",
+        }
+
+    async def test_probe_returns_kind_set(self):
+        """_probe_bridge_kinds 按实际条目数返回类别集合。"""
+        s = _FakeSession(None, None)
+        s.list_resources = AsyncMock(
+            return_value=SimpleNamespace(resources=[SimpleNamespace(uri="a://b")])
+        )
+        s.list_resource_templates = AsyncMock(return_value=SimpleNamespace())
         s.list_prompts = AsyncMock(side_effect=RuntimeError("x"))
-        assert await _session_probes_capability(s, "prompts") is False
+
+        assert await _probe_bridge_kinds(s) == {"resources"}
+
+    async def test_probe_times_out(self):
+        """慢 server 探测超时 → 视为无内容,不拖慢启动。"""
+        import asyncio as _asyncio
+
+        s = _FakeSession(None, None)
+
+        async def _slow():
+            await _asyncio.sleep(10)
+
+        s.list_resources = _slow
+        s.list_prompts = _slow
+
+        from unittest.mock import patch as _patch
+
+        with _patch("uniclaw.tools.mcp.BRIDGE_PROBE_TIMEOUT", 0.05):
+            assert await _probe_bridge_kinds(s) == set()
 
 
 # ── 桥接工具调用链路 ─────────────────────────────────────────

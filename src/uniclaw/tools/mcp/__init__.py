@@ -610,7 +610,13 @@ def _make_mcp_caller(
 # UniClaw 将两者各桥接为 2 个通用工具,让 LLM 能像调普通工具一样访问:
 #   resources → {server}_list_resources / {server}_read_resource
 #   prompts   → {server}_list_prompts   / {server}_get_prompt
-# 只在服务器 capabilities 声明了对应能力时生成,避免为不支持的服务器添噪音工具。
+#
+# 默认**不生成**:每个 server 的 4 个桥接工具约占 490 token schema 并占用同等
+# 数量的扩展工具 LRU 槽位(MAX_LOADED_EXTENDED = 25)。多数搜索类 server(如
+# exa/tavily)虽协议上实现了 resources/prompts 接口,实际并无有用内容,这些
+# 工具从头到尾不会被调用。需要时在 mcp.json 的该 server 条目里显式开启:
+#   "bridge": {"resources": true, "prompts": false}
+# 也支持简写 "bridge": true —— 两者都开。
 
 _BRIDGE_DESCRIPTIONS: dict[str, str] = {
     "list_resources": (
@@ -989,24 +995,70 @@ def _ensure_exa_api_key(mcp_config: dict, config: AppConfig | None) -> None:
         exa["url"] = f"{exa['url']}{sep}exaApiKey={config.EXA_API_KEY}"
 
 
+_BRIDGE_KINDS: tuple[str, ...] = ("resources", "prompts")
+
+# 探测超时(秒)。resources/prompts 的 list 调用在个别慢 server 上可达 2~3 秒
+# (exa 实测 templates 2.76s),超时即视为"无内容",不拖慢启动。
+BRIDGE_PROBE_TIMEOUT = 5.0
+
+
+async def _probe_bridge_kinds(session) -> set[str]:
+    """探测服务器是否**真有** resources / prompts 内容。
+
+    只看 capabilities 声明不够 —— 实测 tavily 声明了 resources/prompts 但两者
+    都是空的,按声明生成会得到 4 个永远返回"无内容"的废工具。这里实际调用
+    list 接口按条目数判定,并带上超时:慢 server 超时即视为无内容。
+
+    两者并行探测;resources 除静态资源外还计入资源模板(如 city://{city}),
+    模板只出现在 list_resource_templates 里。
+    """
+
+    async def _has_resources() -> bool:
+        try:
+            res = await session.list_resources()
+            if list(getattr(res, "resources", None) or []):
+                return True
+            tpl = await session.list_resource_templates()
+            return bool(
+                getattr(tpl, "resource_templates", None)
+                or getattr(tpl, "resourceTemplates", None)
+                or []
+            )
+        except Exception:
+            return False
+
+    async def _has_prompts() -> bool:
+        try:
+            res = await session.list_prompts()
+            return bool(getattr(res, "prompts", None) or [])
+        except Exception:
+            return False
+
+    async def _guard(coro) -> bool:
+        try:
+            return await asyncio.wait_for(coro, timeout=BRIDGE_PROBE_TIMEOUT)
+        except (asyncio.TimeoutError, Exception):
+            return False
+
+    has_r, has_p = await asyncio.gather(
+        _guard(_has_resources()), _guard(_has_prompts())
+    )
+    return {k for k, ok in (("resources", has_r), ("prompts", has_p)) if ok}
+
+
 async def _discover_tools_async(server_name: str, connection: dict) -> list[Tool]:
     """异步连接 MCP 服务器,发现工具并转换为 Tool 对象。
 
-    除 tools 外,还检查服务器 capabilities:
-    - 声明了 resources: 生成 {server}_list_resources / {server}_read_resource
-    - 声明了 prompts:   生成 {server}_list_prompts   / {server}_get_prompt
-    capabilities 里没有显式字段时仍尝试发现(兼容宽松实现),失败则跳过。
+    除 tools 外还生成 resources / prompts 桥接工具:
+    - resources → {server}_list_resources / {server}_read_resource
+    - prompts   → {server}_list_prompts   / {server}_get_prompt
+
+    生成与否由自动探测决定(`_probe_bridge_kinds`):只有能列出条目的类别才生成
+    —— 实测中 tavily 声明了 resources/prompts 但两者皆空,按声明生成会得到
+    4 个永远返回"无内容"的废工具。
     """
     tools = []
-    caps_provides = set()
     async with _connect_mcp(connection) as session:
-        capabilities = getattr(session, "server_capabilities", None)
-        if capabilities is not None:
-            if capabilities.resources is not None:
-                caps_provides.add("resources")
-            if capabilities.prompts is not None:
-                caps_provides.add("prompts")
-
         tools_result = await session.list_tools()
         for mcp_tool in tools_result.tools:
             full_name = f"{server_name}_{mcp_tool.name}"
@@ -1027,29 +1079,12 @@ async def _discover_tools_async(server_name: str, connection: dict) -> list[Tool
                 )
             )
 
-        # resources / prompts 桥接:capabilities 未显式声明时在主连接上
-        # 轻量探测(list_resources/list_prompts),失败静默跳过 —— 宽松实现
-        # 可能不填 capabilities, 但资源/提示词接口实际可用。
-        for kind in ("resources", "prompts"):
-            if kind in caps_provides or await _session_probes_capability(session, kind):
+        bridge_kinds = await _probe_bridge_kinds(session)
+
+        for kind in _BRIDGE_KINDS:
+            if kind in bridge_kinds:
                 tools.extend(_make_bridge_tools(server_name, connection, kind))
-                caps_provides.add(kind)
     return tools
-
-
-async def _session_probes_capability(session, kind: str) -> bool:
-    """在主连接上探测 resources/prompts 接口是否可用。
-
-    仅当 capabilities 未显式声明时调用。探测失败(未实现/协议错误)返回
-    False, 由调用方静默跳过 —— 不产生抛错噪音, 也不注册无用的桥接工具。
-    token 采样的副作用可忽略; 探测成功与否都会让主连接继续复用。
-    """
-    meth = "list_resources" if kind == "resources" else "list_prompts"
-    try:
-        result = await getattr(session, meth)()
-        return result is not None
-    except Exception:
-        return False
 
 
 class MCPManager:

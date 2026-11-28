@@ -2398,6 +2398,17 @@ MCP config lives at `~/.UniClaw/mcp.json`:
 }
 ```
 
+### Bridge tools
+
+If an MCP server exposes `resources` (data resources) or `prompts` (prompt templates), UniClaw automatically generates the corresponding bridge tools:
+
+- `{server}_list_resources` / `{server}_read_resource`
+- `{server}_list_prompts` / `{server}_get_prompt`
+
+**Probed in parallel on connect; generated only when content exists**: UniClaw calls the server's `list_resources` / `list_prompts` and only generates bridges for categories that actually return entries (resource templates count as resources). This is more accurate than trusting the capabilities declaration — some servers such as tavily declare both capabilities while exposing nothing, which would otherwise produce bridge tools that only ever return "no content".
+
+Probing has a 5-second timeout; a timeout counts as no content and does not slow startup.
+
 ### Auth config
 
 HTTP transports pass auth via `headers`:
