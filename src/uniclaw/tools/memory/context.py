@@ -12,11 +12,12 @@ from uniclaw.utils.message import MessageRole
 
 def _get_tool_names() -> dict:
     """延迟获取工具名称,避免循环导入"""
-    from .tools import memory_save, memory_delete
+    from .tools import memory_save, memory_delete, memory_search
 
     return {
         "save": memory_save.name,
         "delete": memory_delete.name,
+        "search": memory_search.name,
     }
 
 
@@ -68,6 +69,19 @@ MEMORY_SYSTEM_PROMPT = """\
 - 普通调试修复默认不保存；但命令/工具失败一旦形成可复用规则,必须保存为 feedback
 
 **在从记忆中推荐之前**:记忆可能已过时,在采取行动之前验证它仍然存在。对于当前状态,优先使用 `git log` 或阅读代码。
+"""
+
+# 自由聊天模式的精简版:该模式加载了记忆工具却不注入完整指南(见
+# context.py 的 _build_free_chat_prompt),只留"何时存/何时不存/怎么操作"
+# 三段必要内容,不含字段说明与格式示例 —— 那部分在自由聊天场景用不上。
+MEMORY_BRIEF_PROMPT = """\
+## 记忆
+
+你有持久化记忆。**何时保存**:用户纠正你、确认方法,或分享应超越本次对话的上下文;
+工具/命令出错且已知原因和正确做法时保存,并写清原因与正确做法。
+**何时不保存**:代码/README/git 历史已有的内容、流水账、临时状态、未确认的推测、通用常识。
+**操作**:用 {save} 保存(修正同名记忆传 `force=True`),用 {delete} 删除,直接改文件会导致索引错误。
+用 {search} 检索相关记忆。
 """
 
 
@@ -214,3 +228,18 @@ def get_memory_system_prompt(root_dir: Path | None = None) -> str:
         format_example=MEMORY_FORMAT_EXAMPLE,
     )
     return f"{prompt}\n\n## MEMORY.md\n{body}"
+
+
+def get_memory_brief_prompt() -> str:
+    """获取精简版记忆指引(自由聊天模式用)。
+
+    自由聊天为省 token 不注入完整的 MEMORY_SYSTEM_PROMPT,但记忆工具照常
+    加载,缺了指引模型就不知道该不该存、怎么覆盖同名记忆。这里只保留
+    "何时存/何时不存/怎么操作"三段。
+    """
+    tool_names = _get_tool_names()
+    return MEMORY_BRIEF_PROMPT.format(
+        save=tool_names["save"],
+        delete=tool_names["delete"],
+        search=tool_names["search"],
+    )

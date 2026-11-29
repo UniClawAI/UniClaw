@@ -192,10 +192,15 @@ def _build_free_chat_prompt(config: AppConfig) -> str:
         ]
     # scope 限制:无论是否有自定义提示词,始终生效
     lines.append("- 有 scope 的工具写入只允许修改项目级,不允许修改用户级")
-    # 仅注入记忆索引(不含操作说明)
+    # 记忆操作指引:记忆工具在自由聊天模式同样加载,缺指引会导致模型不知道
+    # 何时该存、如何覆盖同名记忆。只注入精简版(不含字段说明与格式示例)。
+    from uniclaw.tools.memory.context import get_memory_brief_prompt
+
+    lines += ["", get_memory_brief_prompt()]
+    # 记忆索引(内容本身)— 与上面的 ## 记忆 同级,避免标题层级倒挂
     index = Memory.get_memory_index_preview(task.session.root_dir)
     if index:
-        lines += ["", "# 记忆", index]
+        lines += ["", "## 记忆索引", index]
     # 环境段(日期/目录/PID)— 自由聊天同样需要 root_dir 与当前时间,
     # 统一放到末尾,与主提示词保持一致,避免动态内容打断稳定前缀
     lines += ["", get_env_system_prompt(config)]

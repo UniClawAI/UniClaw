@@ -46,3 +46,20 @@ def test_free_chat_date_only_once(tmp_path):
     config = _make_free_chat_config(tmp_path)
     text = _build_free_chat_prompt(config)
     assert text.count("当前日期:") == 1
+
+
+def test_free_chat_includes_memory_brief(tmp_path):
+    """自由聊天同样加载记忆工具,必须带上精简指引。
+
+    该模式为省 token 不注入完整的 MEMORY_SYSTEM_PROMPT,若连精简版都没有,
+    模型就不知道何时该存、如何覆盖同名记忆。
+    """
+    config = _make_free_chat_config(tmp_path)
+    text = _build_free_chat_prompt(config)
+    assert "## 记忆" in text
+    assert "memory_save" in text
+    assert "force=True" in text
+    # 精简版不含完整指南里的字段说明与格式示例
+    assert "YAML frontmatter" not in text
+    assert "**字段说明**" not in text
+    assert "type`:" not in text

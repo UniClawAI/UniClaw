@@ -23,57 +23,23 @@ def memory_save(
     tool_runtime: ToolRuntime = None,
 ) -> str:
     """
-    保存记忆到存储系统。
+    保存一条持久化记忆,可记录用户偏好、项目信息、反馈等。
 
-    该函数创建一个新的记忆对象,将其持久化存储,并返回保存成功的消息。
-    支持多种记忆类型、来源和作用域,可用于记录用户偏好、项目信息、反馈等内容。
-
-    如果同名记忆已存在且内容不同,默认不会覆盖,而是返回已有记忆和新记忆的内容对比,
-    由调用方决定如何处理:
-    - 合并/覆盖:使用 force=True 调用 memory_save,直接用新记忆替换旧记忆
-    - 改名保存:直接用不同名称调用 memory_save(旧记忆保留)
+    同名记忆已存在且内容不同时默认不覆盖,而是返回新旧内容对比由调用方决定:
+    用 force=True 替换,或换个 name 另存。
 
     Args:
-        name: 记忆的名称,用于唯一标识该记忆条目。建议尽可能详细以避免重名冲突
-              示例格式:"分类-子分类-具体描述"
-              - "项目配置-数据库连接池大小"
-              - "技术栈-Python版本要求"
-              - "开发规范-API命名规则"
-        description: 记忆的描述信息,简要说明记忆的用途或内容
-        content: 记忆的具体内容,包含需要保存的核心信息
-        scope: 记忆的作用域,决定记忆的可见范围,可选值包括:
-               - "user": 用户级别,对所有项目可见
-               - "project": 项目级别,仅对当前项目可见
-        type: 记忆的类型,可选值包括:
-              - "user": 用户相关记忆
-              - "feedback": 反馈信息
-              - "project": 项目相关信息
-              - "reference": 参考资料
-              默认为 "user"
-        source: 记忆的来源,标识记忆的创建者,可选值包括:
-                - "user": 由用户创建
-                - "model": 由模型生成
-                - "tool": 由工具生成
-                默认为 "user"
-        confidence: 记忆的置信度,取值范围为 0-1,表示记忆的可靠程度
-                   默认为 1(最高置信度)
-        force: 是否强制保存。为 True 且同名记忆已存在时,用新记忆替换旧记忆,
-               并在返回结果中包含旧记忆内容。默认 False。
+        name: 记忆名称,唯一标识。"分类-子分类-具体描述",尽量详细避免重名。
+        description: 一句话说明这条记忆的用途。
+        content: 要保存的正文内容。
+        scope: 作用域。user=对所有项目可见,project=仅当前项目可见。
+        type: 记忆类型,默认 user。
+        source: 记忆来源,默认 user。
+        confidence: 置信度 0~1,默认 1。
+        force: 同名且内容不同时是否用新记忆覆盖旧记忆,默认 False。
 
     Returns:
-        str: 保存成功时返回确认消息；同名记忆已存在且内容相同时返回提示；
-             同名但内容不同时返回新旧记忆对比及处理建议
-
-    Example:
-        >>> result = memory_save(
-        ...     name="用户偏好",
-        ...     description="用户喜欢的沟通方式",
-        ...     content="用户偏好简洁直接的回复风格",
-        ...     scope="user",
-        ...     type="user"
-        ... )
-        >>> print(result)
-        记忆 '用户偏好' 已保存。
+        str: 保存结果;同名冲突时返回新旧记忆对比与处理建议。
     """
     config = tool_runtime.config
     # user scope 不需要 root_dir；project scope 需要 root_dir(无 root_dir 时 fallback 到用户级)
@@ -146,27 +112,14 @@ def memory_save(
 @tool
 async def memory_delete(name: str, scope: Scope, tool_runtime: ToolRuntime = None) -> str:
     """
-    按名称删除持久化记忆条目。
-
-    该函数根据指定的名称和作用域定位并删除对应的记忆文件,然后重建索引以保持数据一致性。
-    删除操作是永久性的,无法恢复,请谨慎使用。
+    按名称删除一条持久化记忆。永久删除,不可恢复。
 
     Args:
-        name: 要删除的记忆条目的名称,用于唯一标识目标记忆
-        scope: 记忆的作用域,决定在哪个范围内查找和删除记忆,可选值包括:
-               - "user": 用户级别作用域
-               - "project": 项目级别作用域
+        name: 要删除的记忆名称。
+        scope: 在哪个作用域查找:user=用户级,project=项目级。
 
     Returns:
-        str: 返回删除成功的消息,格式为 "记忆已删除: '{记忆名称}' (作用域: {作用域})"
-
-    Example:
-        >>> result = memory_delete(
-        ...     name="用户偏好",
-        ...     scope="user"
-        ... )
-        >>> print(result)
-        记忆已删除: '用户偏好' (作用域: user)
+        str: 删除结果消息。
     """
     config = tool_runtime.config
     # user scope 不需要 root_dir；project scope 需要从 config 获取 root_dir(无 root_dir 时 fallback 到用户级)
@@ -211,23 +164,13 @@ async def memory_delete(name: str, scope: Scope, tool_runtime: ToolRuntime = Non
 @tool
 def memory_list(scope: Scope, tool_runtime: ToolRuntime = None):
     """
-    列出指定作用域下的所有记忆。
-
-    该函数从存储系统中加载并格式化展示记忆列表,支持按作用域筛选或显示全部记忆。
-    每个记忆条目会显示其类型、作用域、名称、置信度、来源等元数据信息。
+    列出记忆条目(类型、作用域、名称、置信度、来源及描述)。
 
     Args:
-        scope: 记忆的作用域筛选条件,可选值包括:
-               - "user": 仅显示用户级别记忆
-               - "project": 仅显示项目级别记忆
-               - "all": 显示所有作用域的记忆(用户 + 项目)
+        scope: 筛选范围:user=仅用户级,project=仅项目级,all=两者都列出。
 
     Returns:
-        str: 格式化后的记忆列表字符串,包含以下信息:
-             - 记忆总数统计
-             - 每条记忆的详细信息(类型、作用域、名称、置信度、来源)
-             - 记忆的描述信息(如果存在)
-             如果没有记忆,返回相应的提示信息
+        str: 格式化的记忆列表;无记忆时返回提示。
     """
     config = tool_runtime.config
     # 根据scope参数确定要查询的作用域范围
@@ -272,22 +215,14 @@ def memory_list(scope: Scope, tool_runtime: ToolRuntime = None):
 @tool
 async def memory_search(query: str, max_results: int, tool_runtime: ToolRuntime = None) -> str:
     """
-    搜索与查询相关的记忆条目。
-
-    该函数通过 SQLite FTS5 全文检索和 AI 语义筛选相结合的方式,从记忆库中查找与用户查询最相关的记忆。
-    搜索结果按 BM25 相关性 × 0.5 + 置信度 × 近期性 × 0.5 综合排序,并更新记忆的最近使用时间。
+    搜索记忆条目(FTS5 全文检索 + AI 语义补充,按相关性与置信度综合排序)。
 
     Args:
-        query (str): 搜索查询字符串,通过 FTS5 unicode61 分词器在记忆的名称、描述和内容中进行 BM25 匹配
-        max_results (int): 最大返回结果数量
-    Returns:
-        str: 格式化的搜索结果字符串,包含找到的记忆条目信息。如果未找到匹配的记忆,返回提示信息
+        query: 搜索关键词,在记忆的名称、描述、内容中匹配。
+        max_results: 最多返回的条数。
 
-    Note:
-        - 搜索过程:FTS5 BM25 搜索 → AI 语义补充(FTS5 不足时) → 综合排序
-        - BM25 分数归一化到 [0, 1],与置信度 × 近期性各占 50% 权重
-        - 近期性评分采用指数衰减模型,半衰期约为21天
-        - 返回的记忆条目会自动更新最后使用时间
+    Returns:
+        str: 格式化的搜索结果;无匹配时返回提示。
     """
     config = tool_runtime.config
     if not query or not query.strip():
