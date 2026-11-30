@@ -124,7 +124,7 @@ async def cmd_resume(args: str, config: AppConfig) -> bool:
         if answer.strip().lower() != "y":
             await warn("已取消删除", config)
             return True
-        if SessionManager.delete_session(session_id):
+        if await SessionManager.delete_session(session_id, config=config):
             await warn(f"已删除会话: {session_id}", config)
             # WebUI 模式:通知前端会话已删除
             if config.is_webui:

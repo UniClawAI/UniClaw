@@ -200,7 +200,9 @@ class TestSessionDelete:
 
     @pytest.mark.asyncio
     @patch(
-        "uniclaw.tools.session.tools.SessionManager.delete_session", return_value=True
+        "uniclaw.tools.session.tools.SessionManager.delete_session",
+        new_callable=AsyncMock,
+        return_value=True,
     )
     @patch("uniclaw.tools.session.tools.SessionManager.load_session")
     @patch("uniclaw.console.ui.ok", new_callable=AsyncMock)
@@ -213,7 +215,9 @@ class TestSessionDelete:
 
     @pytest.mark.asyncio
     @patch(
-        "uniclaw.tools.session.tools.SessionManager.delete_session", return_value=False
+        "uniclaw.tools.session.tools.SessionManager.delete_session",
+        new_callable=AsyncMock,
+        return_value=False,
     )
     @patch("uniclaw.tools.session.tools.SessionManager.load_session")
     @patch("uniclaw.console.ui.err", new_callable=AsyncMock)

@@ -176,7 +176,7 @@ async def session_delete(
     config = tool_runtime.config
 
     # 执行删除
-    success = SessionManager.delete_session(session_id)
+    success = await SessionManager.delete_session(session_id, config=config)
 
     if success:
         await ok(f"✓ 已删除会话: {title}", config)

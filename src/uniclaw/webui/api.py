@@ -271,7 +271,7 @@ async def delete_session(session_id: str):
     except ValueError:
         config = None
     root_dir = config.root_dir if config else None
-    SessionManager.delete_session(session_id, config=config)
+    await SessionManager.delete_session(session_id, config=config)
     session_cache.pop(session_id, None)
     # 通知前端会话已删除
     await notify_session_deleted(session_id, root_dir)

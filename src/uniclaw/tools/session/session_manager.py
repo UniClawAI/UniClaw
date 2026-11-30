@@ -90,7 +90,9 @@ class SessionManager:
         return items
 
     @classmethod
-    def delete_session(cls, session_id: str, config: AppConfig | None = None) -> bool:
+    async def delete_session(
+        cls, session_id: str, config: AppConfig | None = None
+    ) -> bool:
         metadata = cls._load_metadata()
         meta = metadata.pop(session_id, None)
         # 判断是否为自由聊天并获取 root_dir:config 优先,meta 兜底
@@ -103,6 +105,25 @@ class SessionManager:
         # 清理自由聊天的独立工作目录
         if is_free_chat and root_dir and root_dir.is_dir():
             shutil.rmtree(root_dir, ignore_errors=True)
+        # 清理该会话的 IPython 内核 —— 内核按会话前缀隔离,不清理会留到进程退出。
+        # 失败不阻断删除:内核是附属资源,清理不掉也不该让会话删不掉。
+        try:
+            from uniclaw.tools.ipython.kernel import IPythonKernelManager
+
+            failures = IPythonKernelManager.get_instance().stop_session_kernels(
+                session_id
+            )
+            if failures:
+                from uniclaw.console.ui import warn
+
+                await warn(
+                    f"清理会话 {session_id} 的部分 IPython 内核失败: {'; '.join(failures)}",
+                    config,
+                )
+        except Exception as e:
+            from uniclaw.console.ui import warn
+
+            await warn(f"清理会话 {session_id} 的 IPython 内核失败: {e}", config)
         if not meta:
             return False
         path = cls._resolve_path(meta.get("file_path", ""))

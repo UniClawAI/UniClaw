@@ -763,3 +763,31 @@ print(_json.dumps(_vars, ensure_ascii=False, default=str))
                 await self.stop_kernel(kid)
             except Exception as e:
                 logger.warning(f"停止内核 {kid} 失败: {e}")
+
+    def stop_session_kernels(self, session_id: str) -> list[str]:
+        """同步停止某会话的全部内核,返回失败项的错误描述。
+
+        供会话删除等**同步**清理路径调用(stop_kernel 是 async,那里调不了)。
+        内核 ID 形如 `{session_id}:{user_id}`,按前缀匹配。
+        关停走 kernel_manager.shutdown_kernel(now=True),不等待子进程优雅退出。
+
+        失败项不在此处打日志 —— 本模块无 config,拿不到 UI 通道;由调用方
+        统一用 console.ui.warn 输出,保持 tools/ 的输出走 ui 而非 logger 的约定。
+        内核已从 self.kernels 移除,清理失败也不会留下悬空条目。
+        """
+        prefix = f"{session_id}:"
+        targets = [kid for kid in self.kernels if kid.startswith(prefix)]
+        failures: list[str] = []
+        for kid in targets:
+            info = self.kernels.pop(kid, None)
+            if info is None:
+                continue
+            try:
+                info.client.stop_channels()
+            except Exception:
+                pass
+            try:
+                info.kernel_manager.shutdown_kernel(now=True)
+            except Exception as e:
+                failures.append(f"{kid}: {type(e).__name__}: {e}")
+        return failures

@@ -352,6 +352,90 @@ class TestEnsureKernelRace:
             mgr.kernels.pop("reuse-test", None)
 
 
+class TestKernelSessionScope:
+    """内核按会话隔离:不同会话的同名 kernel_id 不能共享同一个内核。
+
+    回归背景: IPythonKernelManager 是进程级单例,若不按会话加前缀,
+    WebUI 两个会话的 default 内核就是同一个 —— 变量互相污染,接入工具
+    回调后调用更会串到错误的会话。
+    """
+
+    def _rt(self, session_id: str):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            config=SimpleNamespace(
+                current_agent=SimpleNamespace(
+                    session=SimpleNamespace(id=session_id)
+                )
+            )
+        )
+
+    def test_scope_prefixes_session_id(self):
+        from uniclaw.tools.ipython.tools import _scope_kernel_id
+
+        assert _scope_kernel_id("default", self._rt("s1")) == "s1:default"
+        assert _scope_kernel_id("k2", self._rt("s2")) == "s2:k2"
+
+    def test_scope_no_runtime_keeps_id(self):
+        """无 tool_runtime(测试/无上下文)时保持原样。"""
+        from uniclaw.tools.ipython.tools import _scope_kernel_id
+
+        assert _scope_kernel_id("default", None) == "default"
+
+    def test_scope_tolerates_broken_config(self):
+        """config 结构异常时不应崩,退回未加前缀的 ID。"""
+        from types import SimpleNamespace
+
+        from uniclaw.tools.ipython.tools import _scope_kernel_id
+
+        assert _scope_kernel_id("default", SimpleNamespace(config=None)) == "default"
+        assert _scope_kernel_id("default", SimpleNamespace()) == "default"
+
+    def test_different_sessions_get_different_kernels(self):
+        from uniclaw.tools.ipython.tools import _scope_kernel_id
+
+        a = _scope_kernel_id("default", self._rt("schessA"))
+        b = _scope_kernel_id("default", self._rt("schessB"))
+        assert a != b
+
+    def test_error_strips_scope_prefix(self):
+        """报错文本里不能把会话前缀露给模型,否则它会照着带前缀的 ID 再调用。"""
+        from uniclaw.tools.ipython.tools import _strip_scope_in_error
+
+        assert (
+            _strip_scope_in_error("内核 's1:default' 不存在", "s1:default", "default")
+            == "内核 'default' 不存在"
+        )
+        # 无前缀时原样返回
+        assert _strip_scope_in_error("其他错误", "default", "default") == "其他错误"
+
+    async def test_list_kernels_only_shows_own_session(self):
+        """ipython_list_kernels 只列本会话内核,且还原成短 ID。"""
+        from unittest.mock import MagicMock
+
+        from uniclaw.tools.ipython import tools as ipy_tools
+        from uniclaw.tools.ipython.kernel import IPythonKernelManager, KernelInfo
+
+        mgr = IPythonKernelManager.get_instance()
+        mgr.kernels.clear()
+        for kid in ("s1:default", "s1:work", "s2:default"):
+            mgr.kernels[kid] = KernelInfo(
+                kernel_id=kid, kernel_manager=MagicMock(), client=MagicMock()
+            )
+        try:
+            out = await ipy_tools.ipython_list_kernels(
+                tool_runtime=self._rt("s1")
+            )
+            assert "- default:" in out
+            assert "- work:" in out
+            # 其他会话的内核不可见,也不应出现带前缀的 ID
+            assert "s2" not in out
+            assert "s1:" not in out
+        finally:
+            mgr.kernels.clear()
+
+
 class TestListVariablesFilters:
     """ipython_vars 不应把内建/IPython 注入变量列为用户变量。"""
 
