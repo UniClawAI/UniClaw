@@ -33,6 +33,7 @@ def _build_core_tools() -> list:
     from .memory.tools import memory_save, memory_delete, memory_list, memory_search
     from .plan import enter_plan_mode, exit_plan_mode
     from .skill.tools import skill_suggest, skill_read
+    from .ipython.tools import ipython_execute
 
     return [
         Read,
@@ -52,6 +53,10 @@ def _build_core_tools() -> list:
         exit_plan_mode,
         skill_suggest,
         skill_read,
+        # 只提升 ipython_execute: 它的 tools.call 是"连续调用工具、中间结果
+        # 不进上下文"的唯一入口,藏在扩展池里模型根本不会想到。其余 ipython_*
+        # 仍是扩展工具,按需搜索加载。
+        ipython_execute,
     ]
 
 
@@ -306,7 +311,6 @@ def _build_extended_keywords() -> dict[str, list[str]]:
     )
     from .ipython.tools import (
         ipython_start,
-        ipython_execute,
         ipython_inspect,
         ipython_vars,
         ipython_history,
@@ -432,18 +436,6 @@ def _build_extended_keywords() -> dict[str, list[str]]:
             "start kernel",
             "interactive python",
             "交互式python",
-        ],
-        ipython_execute.name: [
-            "ipython",
-            "jupyter",
-            "execute",
-            "run code",
-            "执行代码",
-            "运行代码",
-            "python",
-            "magic",
-            "魔术命令",
-            "代码执行",
         ],
         ipython_inspect.name: [
             "ipython",
@@ -1790,7 +1782,6 @@ def _build_tool_categories() -> dict[str, str]:
     )
     from .ipython.tools import (
         ipython_start,
-        ipython_execute,
         ipython_inspect,
         ipython_vars,
         ipython_history,
@@ -1814,8 +1805,8 @@ def _build_tool_categories() -> dict[str, str]:
         # ── 系统管理 ──
         restart_agent.name: "系统管理",
         # ── IPython ──
+        # ipython_execute 是核心工具(常驻,无需搜索加载),不在扩展分类里
         ipython_start.name: "IPython",
-        ipython_execute.name: "IPython",
         ipython_inspect.name: "IPython",
         ipython_vars.name: "IPython",
         ipython_history.name: "IPython",
@@ -2286,6 +2277,33 @@ def get_parent_only_tool_names() -> set[str]:
                 names.add(_tool_name(t))
         _parent_only_names = names
     return set(_parent_only_names)
+
+
+def is_parent_only_tool(name: str) -> bool:
+    """工具是否为主 agent 专属(子代理不可用)。
+
+    与 ``get_parent_only_tool_names()`` 同一份数据,只是提供单点判断接口。
+    顶层工具执行(MultiAgent._execute_single_tool)与嵌套执行(IPython 里的
+    tools.call)都必须走它 —— 两处各自实现容易改一处漏一处,那正是权限
+    边界失效的典型成因。
+    """
+    return name in get_parent_only_tool_names()
+
+
+def whitelist_of(task) -> set[str] | None:
+    """取子代理的工具白名单(agent_def.tools 声明);非白名单返回 None。
+
+    Args:
+        task: AgentTask。只看它的 tool_whitelist 字段,用鸭子类型接收,
+            避免这里反向依赖 agent 包。
+
+    Returns:
+        set[str] | None: 白名单副本;字段不是集合类型时返回 None(表示不限制)。
+    """
+    wl = getattr(task, "tool_whitelist", None)
+    if isinstance(wl, (set, frozenset, list, tuple)):
+        return set(wl)
+    return None
 
 
 # ── search_tools 元工具 ──────────────────────────────────────

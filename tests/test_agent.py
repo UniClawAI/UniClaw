@@ -483,7 +483,10 @@ class TestExecuteSingleToolLookup:
 
 
 class TestWhitelistHelper:
-    """_whitelist_of 辅助函数: 各类型输入的统一处理。"""
+    """whitelist_of 辅助函数: 各类型输入的统一处理。
+
+    实现位于 tools/registry.py(顶层执行与嵌套执行共用的单一事实来源)。
+    """
 
     def _task(self, whitelist):
         task = MagicMock()
@@ -491,9 +494,9 @@ class TestWhitelistHelper:
         return task
 
     def _whitelist_of(self, task):
-        from uniclaw.agent.multi_agent import _whitelist_of
+        from uniclaw.tools.registry import whitelist_of
 
-        return _whitelist_of(task)
+        return whitelist_of(task)
 
     def test_none_returns_none(self):
         """None(无白名单/全集)返回 None。"""
@@ -533,6 +536,27 @@ class TestWhitelistHelper:
     def test_non_collection_returns_none(self):
         """非集合类型(如字符串)不被误认为白名单。"""
         assert self._whitelist_of(self._task("Read")) is None
+
+
+class TestParentOnlyHelper:
+    """is_parent_only_tool: 主 agent 专属工具判断(顶层/嵌套共用)。"""
+
+    def test_known_parent_only(self):
+        from uniclaw.tools.registry import is_parent_only_tool
+
+        # todolist / computer_use 等仅在主 agent 的 get_tools 里暴露
+        assert is_parent_only_tool("todolist_create") is True
+
+    def test_normal_tool_not_parent_only(self):
+        from uniclaw.tools.registry import is_parent_only_tool
+
+        assert is_parent_only_tool("Read") is False
+        assert is_parent_only_tool("Bash") is False
+
+    def test_unknown_name_is_false(self):
+        from uniclaw.tools.registry import is_parent_only_tool
+
+        assert is_parent_only_tool("definitely_not_a_tool") is False
 
 
 class TestOutputTruncationDetect:

@@ -652,7 +652,9 @@ class TestKeywordsCategories:
         assert categories["kg_search"] == "知识图谱"
         assert categories["DockerCreate"] == "Docker"
         assert categories["browser_start"] == "浏览器"
-        assert categories["ipython_execute"] == "IPython"
+        assert categories["ipython_start"] == "IPython"
+        # ipython_execute 已提升为核心工具,不在扩展分类里
+        assert "ipython_execute" not in categories
 
 
 def _make_search_config(

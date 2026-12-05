@@ -10,6 +10,9 @@ from uniclaw.tools.ipython.kernel import (
     IPythonKernelManager,
 )
 
+# 用于区分 sys.modules 中"原本就没有 _pydev_bundle"与"值为 None"
+_SENTINEL = object()
+
 
 class TestKernelInfo:
     """KernelInfo 数据结构测试。"""
@@ -141,6 +144,95 @@ class TestVariableInfo:
         assert info.length == 3
         assert info.shape == "(3,)"
         assert info.dtype == "int64"
+
+
+class TestUnescapedSubprocess:
+    """调试器跳过上下文管理器(_unescaped_subprocess)。
+
+    统一用 _patch_pydevd 夹具替换 sys.modules,退出时**恢复原值** ——
+    调试环境下 _pydev_bundle 可能真实存在,直接 pop 会破坏后续用例。
+    """
+
+    @pytest.fixture
+    def patch_pydevd(self):
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        original = sys.modules.get("_pydev_bundle", _SENTINEL)
+
+        def _apply(monkey):
+            sys.modules["_pydev_bundle"] = SimpleNamespace(pydev_monkey=monkey)
+
+        def _remove():
+            # 置 None 让 import 抛 ImportError
+            sys.modules["_pydev_bundle"] = None
+
+        yield SimpleNamespace(apply=_apply, remove=_remove, MagicMock=MagicMock)
+
+        if original is _SENTINEL:
+            sys.modules.pop("_pydev_bundle", None)
+        else:
+            sys.modules["_pydev_bundle"] = original
+
+    def test_no_pydevd_passes_through(self):
+        """未装 pydevd 时直接放行,不抛异常。"""
+        from uniclaw.tools.ipython.kernel import _unescaped_subprocess
+
+        with _unescaped_subprocess():
+            pass  # 能走到这里即通过
+
+    def test_pydevd_not_patching_passes_through(self, patch_pydevd):
+        """装了 pydevd 但未开启改写时,不调用 skip。"""
+        from types import SimpleNamespace
+
+        from uniclaw.tools.ipython import kernel as kern
+
+        fake = SimpleNamespace(
+            _get_apply_arg_patching=patch_pydevd.MagicMock(return_value=False),
+            skip_subprocess_arg_patch=patch_pydevd.MagicMock(),
+        )
+        patch_pydevd.apply(fake)
+        with kern._unescaped_subprocess():
+            pass
+        fake.skip_subprocess_arg_patch.assert_not_called()
+
+    def test_pydevd_patching_enters_skip(self, patch_pydevd):
+        """改写已开启时,进入 skip_subprocess_arg_patch。"""
+        from types import SimpleNamespace
+
+        from uniclaw.tools.ipython import kernel as kern
+
+        skip_cm = patch_pydevd.MagicMock()
+        skip_cm.__enter__ = patch_pydevd.MagicMock(return_value=None)
+        skip_cm.__exit__ = patch_pydevd.MagicMock(return_value=False)
+        fake = SimpleNamespace(
+            _get_apply_arg_patching=patch_pydevd.MagicMock(return_value=True),
+            skip_subprocess_arg_patch=patch_pydevd.MagicMock(return_value=skip_cm),
+        )
+        patch_pydevd.apply(fake)
+        with kern._unescaped_subprocess():
+            pass
+        fake.skip_subprocess_arg_patch.assert_called_once()
+        skip_cm.__enter__.assert_called_once()
+
+    def test_missing_api_passes_through(self, patch_pydevd):
+        """pydevd 版本差异(缺 _get_apply_arg_patching)时放行,不抛异常。"""
+        from types import SimpleNamespace
+
+        from uniclaw.tools.ipython import kernel as kern
+
+        patch_pydevd.apply(SimpleNamespace())  # 无 _get_apply_arg_patching
+        with kern._unescaped_subprocess():
+            pass
+
+    def test_import_error_passes_through(self, patch_pydevd):
+        """import 失败时放行。"""
+        from uniclaw.tools.ipython import kernel as kern
+
+        patch_pydevd.remove()
+        with kern._unescaped_subprocess():
+            pass
 
 
 class TestIPythonKernelManager:
@@ -1129,3 +1221,434 @@ class TestIpythonVarsTruncationLabel:
 
         src = Path(kernel.__file__).read_text(encoding="utf-8")
         assert "项, repr " in src
+
+
+# ============================================================
+# 超时/未完成的语义(回归: 曾经静默返回"成功但无输出")
+# ============================================================
+
+
+def _fake_client(queue_builder):
+    """构造假 client: execute 入队 execute_input,get_iopub_msg 消费队列。"""
+    state = {"queue": []}
+
+    def execute(code):
+        msg_id = "msg-0"
+        state["queue"].extend(queue_builder(code, msg_id))
+        return msg_id
+
+    def get_iopub_msg(timeout=None):
+        if state["queue"]:
+            return state["queue"].pop(0)
+        raise Exception("timeout")
+
+    client = MagicMock()
+    client.execute.side_effect = execute
+    client.get_iopub_msg.side_effect = get_iopub_msg
+    return client, state
+
+
+class TestIncompleteExecutionIsFailure:
+    """没收到 idle 绝不能报成功。"""
+
+    @pytest.mark.asyncio
+    async def test_busy_kernel_returns_failure_not_success(self):
+        """内核仍在执行(只有 execute_input,永远等不到 idle)必须报失败。"""
+        mgr = IPythonKernelManager.get_instance()
+        km = MagicMock()
+        km.is_alive.return_value = True
+
+        def builder(code, msg_id):
+            return [
+                {
+                    "parent_header": {"msg_id": msg_id},
+                    "header": {"msg_type": "execute_input"},
+                    "content": {"code": code, "execution_count": 1},
+                }
+            ]
+
+        client, _ = _fake_client(builder)
+        info = KernelInfo(kernel_id="busy-k", kernel_manager=km, client=client)
+        mgr.kernels["busy-k"] = info
+        try:
+            r = await mgr.execute("import time; time.sleep(1000)", "busy-k", timeout=1)
+            assert r.success is False, "内核忙时不能返回成功"
+            assert r.error and "超时" in r.error
+        finally:
+            mgr.kernels.pop("busy-k", None)
+
+    @pytest.mark.asyncio
+    async def test_timeout_keeps_partial_output(self):
+        """超时前已产生的输出必须保留,不能被当成空结果丢掉。"""
+        mgr = IPythonKernelManager.get_instance()
+        km = MagicMock()
+        km.is_alive.return_value = True
+
+        def builder(code, msg_id):
+            return [
+                {
+                    "parent_header": {"msg_id": msg_id},
+                    "header": {"msg_type": "execute_input"},
+                    "content": {"code": code, "execution_count": 1},
+                },
+                {
+                    "parent_header": {"msg_id": msg_id},
+                    "header": {"msg_type": "stream"},
+                    "content": {"name": "stdout", "text": "PARTIAL-BEFORE-TIMEOUT\n"},
+                },
+            ]
+
+        client, _ = _fake_client(builder)
+        info = KernelInfo(kernel_id="partial-k", kernel_manager=km, client=client)
+        mgr.kernels["partial-k"] = info
+        try:
+            r = await mgr.execute("print('x')", "partial-k", timeout=1)
+            assert r.success is False
+            assert "PARTIAL-BEFORE-TIMEOUT" in r.output
+        finally:
+            mgr.kernels.pop("partial-k", None)
+
+    @pytest.mark.asyncio
+    async def test_interrupt_then_idle_is_completed(self):
+        """中断后补收到 idle(带 KeyboardInterrupt)应报超时而非未完成。"""
+        mgr = IPythonKernelManager.get_instance()
+        km = MagicMock()
+        km.is_alive.return_value = True
+        calls = {"n": 0}
+
+        def get_iopub_msg(timeout=None):
+            calls["n"] += 1
+            # 前 3 次(首轮+宽限+中断后首查)什么都没有, 之后给出
+            # KeyboardInterrupt + idle, 模拟内核被中断后收尾
+            if calls["n"] <= 3:
+                raise Exception("timeout")
+            if calls["n"] == 4:
+                return {
+                    "parent_header": {"msg_id": "msg-0"},
+                    "header": {"msg_type": "error"},
+                    "content": {
+                        "ename": "KeyboardInterrupt",
+                        "evalue": "",
+                        "traceback": ["KeyboardInterrupt"],
+                    },
+                }
+            if calls["n"] == 5:
+                return {
+                    "parent_header": {"msg_id": "msg-0"},
+                    "header": {"msg_type": "status"},
+                    "content": {"execution_state": "idle"},
+                }
+            raise Exception("timeout")
+
+        client = MagicMock()
+        client.execute.return_value = "msg-0"
+        client.get_iopub_msg.side_effect = get_iopub_msg
+        info = KernelInfo(kernel_id="int-k", kernel_manager=km, client=client)
+        mgr.kernels["int-k"] = info
+        try:
+            r = await mgr.execute("while True: pass", "int-k", timeout=1)
+            assert r.success is False
+            # 中断导致的 KeyboardInterrupt 要翻译成超时说明,不能原样抛给模型
+            assert "超时" in r.error
+            assert "KeyboardInterrupt" not in r.error
+        finally:
+            mgr.kernels.pop("int-k", None)
+
+    @pytest.mark.asyncio
+    async def test_aborted_request_is_failure_not_success(self):
+        """收到 idle 但没有 execute_input = 内核丢弃了请求,必须报失败。
+
+        ipykernel 中断后进入 aborting 状态,期间到达的 execute_request 被
+        直接丢弃: 只发 busy → idle,**不发 execute_input、代码一行没跑**。
+        只按 idle 判定完成会把它误报成"成功但无输出"。
+        """
+        mgr = IPythonKernelManager.get_instance()
+        km = MagicMock()
+        km.is_alive.return_value = True
+
+        def builder(code, msg_id):
+            # 真实 abort 路径的消息序列: busy → idle,无 execute_input/stream
+            return [
+                {
+                    "parent_header": {"msg_id": msg_id},
+                    "header": {"msg_type": "status"},
+                    "content": {"execution_state": "busy"},
+                },
+                {
+                    "parent_header": {"msg_id": msg_id},
+                    "header": {"msg_type": "status"},
+                    "content": {"execution_state": "idle"},
+                },
+            ]
+
+        client, _ = _fake_client(builder)
+        info = KernelInfo(kernel_id="abort-k", kernel_manager=km, client=client)
+        mgr.kernels["abort-k"] = info
+        try:
+            r = await mgr.execute("print('never runs')", "abort-k", timeout=5)
+            assert r.success is False, "被丢弃的请求不能报成功"
+            assert r.error and "丢弃" in r.error
+            assert r.output == ""
+        finally:
+            mgr.kernels.pop("abort-k", None)
+
+    @pytest.mark.asyncio
+    async def test_normal_execution_still_succeeds(self):
+        """有 execute_input + idle 的正常执行仍须报成功(防止 started 判定过严)。"""
+        mgr = IPythonKernelManager.get_instance()
+        km = MagicMock()
+        km.is_alive.return_value = True
+
+        def builder(code, msg_id):
+            return [
+                {
+                    "parent_header": {"msg_id": msg_id},
+                    "header": {"msg_type": "execute_input"},
+                    "content": {"code": code, "execution_count": 7},
+                },
+                {
+                    "parent_header": {"msg_id": msg_id},
+                    "header": {"msg_type": "stream"},
+                    "content": {"name": "stdout", "text": "OK-OUTPUT\n"},
+                },
+                {
+                    "parent_header": {"msg_id": msg_id},
+                    "header": {"msg_type": "status"},
+                    "content": {"execution_state": "idle"},
+                },
+            ]
+
+        client, _ = _fake_client(builder)
+        info = KernelInfo(kernel_id="normal-k", kernel_manager=km, client=client)
+        mgr.kernels["normal-k"] = info
+        try:
+            r = await mgr.execute("print('OK-OUTPUT')", "normal-k", timeout=5)
+            assert r.success is True
+            assert "OK-OUTPUT" in r.output
+            assert r.execution_count == 7
+        finally:
+            mgr.kernels.pop("normal-k", None)
+
+    @pytest.mark.asyncio
+    async def test_dead_kernel_after_timeout_reports_dead(self):
+        """超时期间内核挂掉: 报"已终止",不能报"超时"或成功。"""
+        mgr = IPythonKernelManager.get_instance()
+        km = MagicMock()
+        km.is_alive.return_value = False
+        client = MagicMock()
+        client.execute.return_value = "msg-0"
+        client.get_iopub_msg.side_effect = Exception("timeout")
+        info = KernelInfo(kernel_id="dead-t", kernel_manager=km, client=client)
+        mgr.kernels["dead-t"] = info
+        try:
+            with pytest.raises(RuntimeError, match="已终止"):
+                await mgr.execute("x", "dead-t", timeout=1)
+        finally:
+            mgr.kernels.pop("dead-t", None)
+
+
+class TestSubmitErrorHasReason:
+    """提交执行失败时必须带出异常类型,不能是空原因。"""
+
+    @pytest.mark.asyncio
+    async def test_empty_exception_message_falls_back_to_type(self):
+        mgr = IPythonKernelManager.get_instance()
+        km = MagicMock()
+        km.is_alive.return_value = True
+        client = MagicMock()
+        client.execute.side_effect = OSError("")  # 空消息
+        info = KernelInfo(kernel_id="empty-err", kernel_manager=km, client=client)
+        mgr.kernels["empty-err"] = info
+        try:
+            with pytest.raises(RuntimeError) as ei:
+                await mgr.execute("x", "empty-err", timeout=1)
+            msg = str(ei.value)
+            assert "提交执行失败" in msg
+            assert not msg.rstrip().endswith(":")  # 冒号后不能为空
+            assert "OSError" in msg
+        finally:
+            mgr.kernels.pop("empty-err", None)
+
+
+class TestConsoleEncodingFix:
+    """`!cmd` 的输出自适应解码(UTF-8 优先,控制台代码页兜底)。"""
+
+    def test_injection_code_only_on_windows(self):
+        """注入代码自身带平台判断,非 Windows 下是 no-op,不会炸内核。"""
+        from uniclaw.tools.ipython.tools import _CONSOLE_ENCODING_CODE
+
+        compile(_CONSOLE_ENCODING_CODE, "<console-enc>", "exec")
+        assert 'win32' in _CONSOLE_ENCODING_CODE
+
+    def test_injection_probes_real_code_page(self):
+        """兜底编码必须探测真实代码页 —— 控制台代码页是每个内核进程各自的属性。"""
+        from uniclaw.tools.ipython.tools import _CONSOLE_ENCODING_CODE
+
+        assert "GetConsoleOutputCP" in _CONSOLE_ENCODING_CODE
+        assert "GetOEMCP" in _CONSOLE_ENCODING_CODE  # 探测失败时的退路
+        # 兜底编码是探测结果,不是写死的 —— 但允许存在显式的 cp936 默认值
+        # (探测失败时退路),只要它只在探测之后才被采用。
+        assert '_fallback = "cp936"' in _CONSOLE_ENCODING_CODE  # 显式默认
+        assert 'if _cp:' in _CONSOLE_ENCODING_CODE  # 探测后才覆盖
+
+    def test_uses_adaptive_codec_not_single_encoding(self):
+        """必须注册自适应 codec,而不是把 DEFAULT_ENCODING 设成单一编码。
+
+        单一编码只能对一类子进程: 设 cp936 则 `!python` 的 UTF-8 输出乱码;
+        设 utf-8 则 cmd 内建的 GBK 输出乱码。
+        """
+        from uniclaw.tools.ipython.tools import _CONSOLE_CODEC_NAME
+
+        assert _CONSOLE_CODEC_NAME == "uniclaw-auto"
+
+        from uniclaw.tools.ipython.tools import _CONSOLE_ENCODING_CODE
+
+        assert "uniclaw-auto" in _CONSOLE_ENCODING_CODE
+        assert "_cd.register(_search)" in _CONSOLE_ENCODING_CODE
+        # 判据是"解出来像不像乱码",不是"解码是否报错"
+        assert "_mojibake" in _CONSOLE_ENCODING_CODE
+        assert 'decode("utf-8")' in _CONSOLE_ENCODING_CODE
+
+    def test_patches_process_win32_not_global_encoding(self):
+        """只改 _process_win32 的绑定,不动 IPython 全局 DEFAULT_ENCODING。"""
+        from uniclaw.tools.ipython.tools import _CONSOLE_ENCODING_CODE
+
+        assert "_process_win32" in _CONSOLE_ENCODING_CODE
+        # 全局常量被 clipboard/测试工具复用,改成 OEM 代码页会连累它们
+        assert "encoding.DEFAULT_ENCODING =" not in _CONSOLE_ENCODING_CODE
+
+    def test_adaptive_codec_decodes_both_encodings(self):
+        """自适应 codec 必须同时解对 UTF-8 和 cp936 字节。"""
+        from uniclaw.tools.ipython.tools import _CONSOLE_ENCODING_CODE
+
+        code = compile(_CONSOLE_ENCODING_CODE, "<console-enc>", "exec")
+        ns: dict = {"__name__": "test_ns"}
+        exec(code, ns)
+        # 注入代码只在 win32 下执行,这里手动跑一次验证逻辑
+        fn = ns.get("_uniclaw_fix_console_encoding")
+        if fn is None:
+            pytest.skip("非 Windows,注入代码是 no-op")
+        assert callable(fn)
+        fallback = fn()
+        assert isinstance(fallback, str) and fallback.startswith("cp")
+        # 注册的 codec 必须能解两种字节
+        utf8_bytes = "中文 UTF8".encode("utf-8")
+        gbk_bytes = "中文 GBK".encode("cp936")
+        assert utf8_bytes.decode("uniclaw-auto") == "中文 UTF8"
+        assert gbk_bytes.decode("uniclaw-auto") == "中文 GBK"
+        # 混排也应各自正确
+        mixed = gbk_bytes + b"\n" + utf8_bytes + b"\n"
+        assert mixed.decode("uniclaw-auto") == "中文 GBK\n中文 UTF8\n"
+
+    def test_adaptive_codec_handles_ambiguous_gbk_bytes(self):
+        """GBK 字节恰好也是合法 UTF-8 时,不能被 UTF-8 抢走。
+
+        `一一` 的 GBK 字节是 d2 bb d2 bb,按 UTF-8 能**无错**解成 `һһ`
+        (U+04BB 西里尔)。只按"解码是否报错"判断会把它误判成 UTF-8,
+        这正是真实 cmd 输出里 `echo 一一` 显示成 `һһ` 的原因。
+        """
+        from uniclaw.tools.ipython.tools import _CONSOLE_ENCODING_CODE
+
+        code = compile(_CONSOLE_ENCODING_CODE, "<console-enc>", "exec")
+        ns: dict = {"__name__": "test_ns"}
+        exec(code, ns)
+        fn = ns.get("_uniclaw_fix_console_encoding")
+        if fn is None:
+            pytest.skip("非 Windows,注入代码是 no-op")
+        if fn() is None:
+            pytest.skip("内核侧探测失败,codec 未注册")
+
+        # 这些汉字的 GBK 字节恰好都是合法 UTF-8,是判别力的关键样本
+        for text in ("一一", "一位", "一堞", "目录 C:\\Users", "褍"):
+            raw = text.encode("cp936")
+            # 前置条件: 该字节确实能被 UTF-8 无错解开(否则不是歧义样本)
+            raw.decode("utf-8")
+            assert raw.decode("uniclaw-auto") == text, f"{text} 被误判"
+
+    def test_adaptive_codec_keeps_real_utf8_with_accents(self):
+        """欧洲重音(é/ü/ñ)也在 U+0080~U+07FF,不能被当成 GBK 乱码。
+
+        它们与 GBK 误读的区别: 重音字符是**孤立**夹在 ASCII 里的,
+        而 GBK 误读会产生**连续 2 个**此类字符。
+        """
+        from uniclaw.tools.ipython.tools import _CONSOLE_ENCODING_CODE
+
+        code = compile(_CONSOLE_ENCODING_CODE, "<console-enc>", "exec")
+        ns: dict = {"__name__": "test_ns"}
+        exec(code, ns)
+        fn = ns.get("_uniclaw_fix_console_encoding")
+        if fn is None or fn() is None:
+            pytest.skip("非 Windows 或 codec 未注册")
+
+        for text in ("café", "naïve", "München", "日本語のテスト", "한국어 테스트"):
+            assert text.encode("utf-8").decode("uniclaw-auto") == text, f"{text} 被误判"
+
+    def test_adaptive_codec_handles_trailing_newline(self):
+        """带行尾换行的 UTF-8 输出不能被误判成 GBK。
+
+        回归: _mojibake 曾把 `ord(ch) < 0x20` 一律当乱码标志,而 _decode 用
+        splitlines(keepends=True) 切行 —— 每段都带 \\n,于是**所有**真实
+        UTF-8 输出都被判成乱码并回退 GBK,`!cmd` 中文全变乱码。
+        旧测试用的样本不带换行,恰好绕过了这个 bug。
+        """
+        from uniclaw.tools.ipython.tools import _CONSOLE_ENCODING_CODE
+
+        code = compile(_CONSOLE_ENCODING_CODE, "<console-enc>", "exec")
+        ns: dict = {"__name__": "test_ns"}
+        exec(code, ns)
+        fn = ns.get("_uniclaw_fix_console_encoding")
+        if fn is None or fn() is None:
+            pytest.skip("非 Windows 或 codec 未注册")
+
+        # 真实 !cmd 输出永远带换行;三种行尾都要正确
+        for text in ("café", "中文", "naïve", "日本語", "한국어"):
+            for suffix in ("\n", "\r\n"):
+                src = text + suffix
+                got = src.encode("utf-8").decode("uniclaw-auto")
+                assert got == src, f"{src!r} 被误判为 GBK: {got!r}"
+        # 制表符同理(也 < 0x20)
+        tabbed = "中文\t值\n"
+        assert tabbed.encode("utf-8").decode("uniclaw-auto") == tabbed
+
+    def test_adaptive_codec_handles_mixed_encodings_with_newlines(self):
+        """同一 cell 里 GBK 与 UTF-8 混排(都带换行)也要各解各的。"""
+        from uniclaw.tools.ipython.tools import _CONSOLE_ENCODING_CODE
+
+        code = compile(_CONSOLE_ENCODING_CODE, "<console-enc>", "exec")
+        ns: dict = {"__name__": "test_ns"}
+        exec(code, ns)
+        fn = ns.get("_uniclaw_fix_console_encoding")
+        if fn is None or fn() is None:
+            pytest.skip("非 Windows 或 codec 未注册")
+
+        mixed = "中文GBK\n".encode("cp936") + "café UTF8\n".encode("utf-8")
+        assert mixed.decode("uniclaw-auto") == "中文GBK\ncafé UTF8\n"
+
+    @pytest.mark.asyncio
+    async def test_skips_when_kernel_missing(self):
+        """内核不存在时静默跳过,不抛异常、不占 [In N] 编号。"""
+        from uniclaw.tools.ipython import tools as ipy_tools
+
+        # 不该抛,也不该留下"已修"标记
+        await ipy_tools._ensure_console_encoding("no-such-kernel")
+        assert "no-such-kernel" not in ipy_tools._console_encoding_done
+
+    @pytest.mark.asyncio
+    async def test_stop_clears_marker_so_restart_refixes(self):
+        """同 ID 重启的内核必须重做修复,否则 `!cmd` 又变乱码。"""
+        from uniclaw.tools.ipython import tools as ipy_tools
+
+        # 无 tool_runtime 时 scoped_id 就是用输入的 ID 本身
+        marker = "enc-restart"
+        ipy_tools._console_encoding_done.add(marker)
+        mgr = IPythonKernelManager.get_instance()
+        km = MagicMock()
+        km.is_alive.return_value = True
+        mgr.kernels[marker] = KernelInfo(
+            kernel_id=marker, kernel_manager=km, client=MagicMock()
+        )
+        try:
+            await ipy_tools.ipython_stop(marker)
+        finally:
+            mgr.kernels.pop(marker, None)
+        assert marker not in ipy_tools._console_encoding_done

@@ -4,16 +4,25 @@ IPython 内核管理 - 管理 IPython 内核生命周期和代码执行。
 基于 jupyter_client 实现内核的启动、停止、代码执行、变量检查等功能。
 """
 
+from __future__ import annotations
+
 import ast
 import asyncio
+import contextlib
 import json
 import logging
 import os
 import re
+import sys
 import time
+from collections.abc import Generator
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from jupyter_client.blocking.client import BlockingKernelClient
+    from jupyter_client.manager import KernelManager
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +32,49 @@ _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
 # inspect_variable 的 repr/str 预览上限(字符)。截断在内核侧完成,
 # 避免 20 万元素 list 的全量 repr 穿过 IPC 把上下文/内存打爆。
 INSPECT_TEXT_LIMIT = 1200
+
+# 执行超时后补收 idle 的宽限时间(秒)。内核可能恰好在超时瞬间跑完,
+# 不补收会把它误判成"超时",并丢掉刚产生的输出。
+TIMEOUT_GRACE = 1.0
+
+# 中断内核后等待其回到 idle 的时间(秒)。中断信号是异步的,内核还要把
+# 当前 cell 的 KeyboardInterrupt 收尾、发完剩余输出才会发出 idle。
+TIMEOUT_AFTER_INTERRUPT = 5.0
+
+
+def _aborted_error() -> str:
+    """内核丢弃了本次执行请求的报错文本。
+
+    中断(上次超时触发)后 ipykernel 会进入 aborting 状态,期间到达的
+    execute_request 被直接丢弃 —— 只回一个 shell 通道的 aborted 回复和
+    iopub 的 idle,**不发 execute_input、代码一行都没跑**。仅凭 idle 判定
+    完成会把它误报成"成功但无输出",上层因此以为代码跑过了。
+
+    不写具体秒数: 丢弃是内核立即决定的,与调用方的 timeout 无关,
+    写"超时 N 秒内未开始执行"会让人误以为真的等了 N 秒。
+    """
+    return (
+        "内核丢弃了本次执行(未开始执行),代码没有运行,包括赋值在内的"
+        "副作用都不会发生。这通常由上一次执行超时触发的中断引起:中断后"
+        "内核会短暂拒绝排队的执行请求。重新调用一次即可(通常第二次就正常)。"
+    )
+
+
+def _timeout_error(timeout: int, interrupted: bool) -> str:
+    """执行超时的报错文本。
+
+    超时绝不能返回"成功但无输出" —— 上层会当成代码跑过了。必须说明
+    代码没跑完、哪些副作用不会发生,以及内核当前究竟处于什么状态。
+    """
+    head = f"执行超时({timeout}s),代码未跑完,上方输出只是超时前已产生的部分"
+    if interrupted:
+        tail = "已发出中断并等内核回到空闲;未执行的代码(含赋值等副作用)不会运行。"
+    else:
+        tail = (
+            "中断信号未能让内核回到空闲,它可能仍在执行之前的代码,"
+            "后续调用会排队等待;必要时用 ipython_stop 强制结束。"
+        )
+    return f"{head}。{tail}"
 
 
 def _kernel_alive(info: "KernelInfo") -> bool:
@@ -48,6 +100,42 @@ def _dead_kernel_error(kernel_id: str) -> str:
     return (
         f"IPython 内核已终止(kernel_id={kernel_id!r}),请用 ipython_start 重新启动"
     )
+
+
+@contextlib.contextmanager
+def _unescaped_subprocess() -> Generator[None]:
+    """临时关掉调试器对子进程参数的重写(仅在 debugpy 附加时生效)。
+
+    VS Code 以 "启动调试" 方式跑 UniClaw 时,进程里装了 pydevd 的
+    multiprocess 钩子,`subprocess`/`os.exec*` 的启动参数会被改写成
+    "先用 pydevd 包一层再启动子进程"。jupyter_client 启内核正是走
+    `subprocess.Popen([python, -m, ipykernel_launcher, ...])`,被改写后
+    子进程变成 pydevd 等待调试器连接的桩(Windows 上直接卡死,表现为
+    "Kernel died before replying to kernel_info";POSIX 上则等待连接超时)。
+
+    内核是独立进程,不需要被调试,这里用 pydevd 官方的线程局部开关跳过改写。
+    线程局部意味着必须在使用它的线程里进入 ——start_kernel 的启动动作跑在
+    asyncio.to_thread 的工作线程中,故该上下文必须在 _start 内部打开。
+    """
+    monkey = None
+    try:
+        from _pydev_bundle import pydev_monkey  # type: ignore[import-not-found]
+
+        # 只有真的处于"改写子进程参数"状态时才需要干预
+        if pydev_monkey._get_apply_arg_patching():
+            monkey = pydev_monkey
+    except (ImportError, AttributeError):
+        # ImportError: 未运行在调试器下(常规路径,绝大多数情况)
+        # AttributeError: pydevd 版本差异,缺 _get_apply_arg_patching ——
+        #   拿不到状态就当没开改写。宁可少做一次干预,也不让内核启动因
+        #   调试器版本不同而中断。
+        monkey = None
+
+    if monkey is None:
+        yield
+        return
+    with monkey.skip_subprocess_arg_patch():
+        yield
 
 
 def _unwrap_str_repr(text: str) -> str:
@@ -98,13 +186,52 @@ class KernelInfo:
     """内核连接信息。"""
 
     kernel_id: str
-    kernel_manager: Any  # jupyter_client.KernelManager
-    client: Any  # jupyter_client.BlockingKernelClient
+    kernel_manager: KernelManager
+    client: BlockingKernelClient
     created_at: float = field(default_factory=time.time)
     execution_count: int = 0
     history: list[str] = field(default_factory=list)
     # 同一内核的代码执行必须串行,否则并发读取 iopub 队列会错乱
-    exec_lock: Any = field(default_factory=asyncio.Lock)
+    exec_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # 当前正在执行的 msg_id,中断时用于判定"有执行在跑"。
+    # 空串表示空闲 —— interrupt_kernel 在空闲时调用会误伤下一次执行。
+    active_msg_id: str = ""
+    # 工具桥是否已注入本内核。**挂在 KernelInfo 而不是全局集合**:
+    # 内核崩溃后重建是一个全新的 KernelInfo,全局集合里的旧条目会让注入被
+    # 误判为"已完成",新内核里实际没有 tools 对象。
+    bridge_injected: bool = False
+
+
+# 单次执行返回给上层的 stdout/stderr 文本上限(字符)。
+# 不设上限时,一句 `for i in range(200000): print(i)` 会把几十万行原样灌进
+# 上下文 —— 既挤爆 token,又让真正的结论被淹没。ipython_inspect 早有截断,
+# 执行输出却没有,这里补齐。
+MAX_OUTPUT_CHARS = 30_000
+
+# 截断时保留头尾各多少字符。头看开头发生了什么,尾看最后报错/结果,
+# 中间的重复部分才是真正可丢的。
+_TRUNC_KEEP_HEAD = 20_000
+_TRUNC_KEEP_TAIL = 10_000
+
+
+def _truncate_output(text: str) -> str:
+    """超长输出保留头尾、中间标注省略量。
+
+    头尾都留是因为两种信息都很关键: 开头能看出程序跑到哪一步,结尾往往是
+    断言失败/报错的现场。只留头会把最需要的尾部信息丢掉。
+    """
+    if len(text) <= MAX_OUTPUT_CHARS:
+        return text
+    head = text[:_TRUNC_KEEP_HEAD]
+    tail = text[-_TRUNC_KEEP_TAIL:]
+    omitted = len(text) - len(head) - len(tail)
+    return (
+        f"{head}\n"
+        f"...[输出过长已截断: 中间省略 {omitted} 字符,"
+        f"原文共 {len(text)} 字符; 需要完整内容请改写代码只打印摘要,"
+        f"或把结果写入文件后分段读取]...\n"
+        f"{tail}"
+    )
 
 
 @dataclass
@@ -123,7 +250,7 @@ class ExecutionResult:
         parts.append(f"[In {self.execution_count}]")
 
         if self.output:
-            parts.append(self.output)
+            parts.append(_truncate_output(self.output))
 
         if self.rich_outputs:
             for out in self.rich_outputs:
@@ -257,7 +384,10 @@ class IPythonKernelManager:
 
         def _start():
             km = KernelManager(kernel_name=kernel_name)
-            km.start_kernel()
+            # 内核必须是不被调试器改写的干净子进程 —— 见 _unescaped_subprocess。
+            # 该上下文是线程局部的,而本函数就跑在 to_thread 的工作线程里,正确。
+            with _unescaped_subprocess():
+                km.start_kernel()
             kc = km.client()
             kc.start_channels()
             try:
@@ -345,6 +475,36 @@ class IPythonKernelManager:
             return False
         return _kernel_alive(info)
 
+    async def interrupt_kernel(self, kernel_id: str = "default") -> bool:
+        """中断内核中正在执行的代码(等价于用户在 Jupyter 里按停止键)。
+
+        内核里的死循环/长耗时计算必须靠这个才能停下 —— 取消外层的 asyncio
+        task 只会放弃等待,内核进程仍在满速跑,后续 execute 拿不到 iopub。
+
+        空闲时不发中断信号: 那会误伤紧接着的下一次执行。
+
+        Returns:
+            bool: 是否真的发出了中断(False 表示内核不存在或当前空闲)。
+        """
+        info = self.kernels.get(kernel_id)
+        if info is None or not _kernel_alive(info):
+            return False
+        if not info.active_msg_id:
+            return False
+
+        def _interrupt() -> None:
+            # interrupt_kernel 默认发 SIGINT(Windows 上是控制台中断事件),
+            # 被内核的信号处理器转成 KeyboardInterrupt,正常回到 idle
+            info.kernel_manager.interrupt_kernel()
+
+        try:
+            await asyncio.to_thread(_interrupt)
+        except OSError as e:
+            # 进程已退出等外部原因,不是 bug —— 中断失败不阻断上层流程
+            logger.warning("中断内核 %s 失败: %s", kernel_id, e)
+            return False
+        return True
+
     async def stop_kernel(self, kernel_id: str = "default") -> str:
         """停止并移除一个内核。
 
@@ -413,19 +573,45 @@ class IPythonKernelManager:
                 # 通道已关(内核死亡)或提交失败
                 if not _kernel_alive(info):
                     raise RuntimeError(_dead_kernel_error(kernel_id)) from e
-                raise RuntimeError(f"提交执行失败: {e}") from e
+                # 通道被 stop_kernel 关掉时异常可能是空消息(如
+                # Channel closed 的裸 OSError),直接把 str(e) 拼进去会得到
+                # "提交执行失败: "(冒号后为空),无从排查。
+                detail = str(e) or type(e).__name__
+                raise RuntimeError(f"提交执行失败: {detail}") from e
+            info.active_msg_id = msg_id
 
-            def _collect():
-                stdout_parts = []
-                stderr_parts = []
-                rich_outputs = []
+            # 跨两次 collect(超时 → 中断后补收)共用同一组累积容器,
+            # 否则补收会覆盖掉超时前已经收到的输出。
+            stdout_parts: list[str] = []
+            stderr_parts: list[str] = []
+            rich_outputs: list[dict] = []
+            # 是否真的发出了中断。仅在超时路径上可能置 True。
+            interrupted = False
+
+            def _collect(msg_id: str, first_timeout: float):
+                """收本次执行产生的 iopub 消息,直到 idle 或等待超时。
+
+                输出累积到外层容器,本函数只报告状态。
+
+                Args:
+                    msg_id: 本次执行的 jupyter 消息 ID。
+                    first_timeout: 等待下一条消息的秒数。超时后
+                        `_execute_with_interrupt` 会中断内核再带宽限调一次。
+
+                Returns:
+                    (error_info, kernel_count, completed, started)。completed
+                    表示收到本次执行的 idle;started 表示收到 execute_input
+                    (内核真的接受并开始执行本条)。两者都要为 True 才算成功 ——
+                    aborted 的请求只有 idle 没有 execute_input,绝不能报成功。
+                """
                 error_info = None
                 kernel_count = None
                 completed = False
+                started = False
 
                 while True:
                     try:
-                        msg = info.client.get_iopub_msg(timeout=timeout)
+                        msg = info.client.get_iopub_msg(timeout=first_timeout)
                     except Exception:
                         break
 
@@ -440,6 +626,7 @@ class IPythonKernelManager:
 
                     if msg_type == IopubMsgType.EXECUTE_INPUT:
                         # 内核实际分配的 [In N] 编号,并发下比共享计数器可靠
+                        started = True
                         kc = content.get("execution_count")
                         if isinstance(kc, int):
                             kernel_count = kc
@@ -490,39 +677,59 @@ class IPythonKernelManager:
                                 completed = True
                                 break
 
-                return (
-                    stdout_parts,
-                    stderr_parts,
-                    rich_outputs,
-                    error_info,
-                    kernel_count,
-                    completed,
-                )
+                return (error_info, kernel_count, completed, started)
 
             try:
-                (
-                    stdout_parts,
-                    stderr_parts,
-                    rich_outputs,
-                    error_info,
-                    kernel_count,
-                    completed,
-                ) = await asyncio.to_thread(_collect)
-            except Exception as e:
-                if not _kernel_alive(info):
-                    raise RuntimeError(_dead_kernel_error(kernel_id)) from e
-                return ExecutionResult(
-                    success=False,
-                    output="",
-                    error=f"执行超时或通信失败: {e}",
-                    rich_outputs=[],
-                    execution_count=local_count,
+                error_info, kernel_count, completed, started = await asyncio.to_thread(
+                    _collect, msg_id, timeout
                 )
 
-            # 收满 idle 之前进程挂掉(如 os._exit)→ 死内核;
-            # 仅超时且进程仍存活 → 慢执行,不误判为死亡
-            if not completed and not _kernel_alive(info):
-                raise RuntimeError(_dead_kernel_error(kernel_id))
+                # 没收到 idle 且进程已死 → 死内核,不必再补收/中断:
+                # 死掉的内核不会再有输出,中断也无处可发。放在补收之前判,
+                # 既省掉 1s 宽限 + 5s 中断等待,也避免把"已终止"误报成"超时"。
+                if not completed and not _kernel_alive(info):
+                    raise RuntimeError(_dead_kernel_error(kernel_id))
+
+                if not completed:
+                    # 首轮超时。此时直接返回会在两种情况下出错:
+                    #   1) 内核恰好在超时瞬间跑完 —— 输出被丢、误报超时;
+                    #   2) 内核仍在跑 —— 返回"成功但无输出",模型当成已执行。
+                    # 因此先补收一小段宽限,仍未完成才中断内核。
+                    try:
+                        error_info, kernel_count, completed, started = (
+                            await asyncio.to_thread(_collect, msg_id, TIMEOUT_GRACE)
+                        )
+                    except Exception:
+                        completed = False
+
+                if not completed:
+                    # 宽限期间进程可能刚挂掉,再确认一次,免得白等中断
+                    if not _kernel_alive(info):
+                        raise RuntimeError(_dead_kernel_error(kernel_id))
+                    # interrupt_kernel 只在 active_msg_id 非空时才发信号,
+                    # 所以必须在清空它之前调用。
+                    # 注意它的返回值只表示"信号发出去了",不代表内核真的停了 ——
+                    # Windows 上是 SetEvent 唤醒 ParentPollerWindows,而
+                    # time.sleep 等阻塞系统调用未必能被它打断。是否真停下
+                    # 以下面补收能否拿到 idle 为准。
+                    await self.interrupt_kernel(kernel_id)
+                    # 中断是异步的: 内核要发完剩余输出、收尾
+                    # KeyboardInterrupt 才会发出 idle。不补收就会把
+                    # "已中断"误判成"仍在跑"。
+                    try:
+                        error_info, kernel_count, completed, started = (
+                            await asyncio.to_thread(
+                                _collect, msg_id, TIMEOUT_AFTER_INTERRUPT
+                            )
+                        )
+                    except Exception:
+                        completed = False
+                    # 只有真的收到 idle 才算被停住;否则如实报告内核仍忙。
+                    interrupted = completed
+            finally:
+                # 无论如何都清空: 否则 interrupt_kernel 会把空闲期误判成"有执行在跑",
+                # 误伤下一次 execute。放在 finally 里,collect 抛异常的路径也不会漏。
+                info.active_msg_id = ""
 
         # 优先用内核实际分配的 execution_count(即 [In N] 的 N),
         # 否则用本次在锁内记下的 local_count — 二者都与"本条执行"绑定
@@ -538,11 +745,47 @@ class IPythonKernelManager:
             tmp_name_pat = re.compile(r"\b\d+\.py\b")
             evalue = tmp_name_pat.sub("<input>", error_info["evalue"])
             tb = tmp_name_pat.sub("<input>", tb)
+            # 我们主动发的中断会让 cell 以 KeyboardInterrupt 收尾。裸的
+            # KeyboardInterrupt traceback 会让模型以为是自己代码的问题,
+            # 实际原因是超时 —— 换成超时说明,并附上中断前的部分输出。
+            if interrupted and error_info["ename"] == "KeyboardInterrupt":
+                return ExecutionResult(
+                    success=False,
+                    output=stdout,
+                    error=_timeout_error(timeout, interrupted=True),
+                    rich_outputs=rich_outputs,
+                    execution_count=exec_count,
+                )
             error_text = f"{error_info['ename']}: {evalue}\n{tb}"
             return ExecutionResult(
                 success=False,
                 output=stdout,
                 error=error_text,
+                rich_outputs=rich_outputs,
+                execution_count=exec_count,
+            )
+
+        if not completed:
+            # 没收到 idle = 代码没跑完。绝不能报 success —— 否则上层把
+            # "内核正忙着,这条根本没执行"当成"已经跑过了"。
+            # 被中断的 cell 若已产生 KeyboardInterrupt,error_info 分支已返回,
+            # 这里剩下的是"中断也没等到 idle"的情况。
+            return ExecutionResult(
+                success=False,
+                output=stdout,
+                error=_timeout_error(timeout, interrupted),
+                rich_outputs=rich_outputs,
+                execution_count=exec_count,
+            )
+
+        if not started:
+            # 收到了 idle 却没有 execute_input = 内核根本没接受这条请求
+            # (aborting 状态下直接丢弃,只回 idle)。代码一行都没跑,
+            # 报 success 会让上层以为执行过了 —— 这正是要修的假成功。
+            return ExecutionResult(
+                success=False,
+                output=stdout,
+                error=_aborted_error(),
                 rich_outputs=rich_outputs,
                 execution_count=exec_count,
             )

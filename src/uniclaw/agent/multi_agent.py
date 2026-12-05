@@ -528,30 +528,6 @@ def _tool_in_full_catalog(name: str) -> bool:
     return name in ToolRegistry.get_instance().get_all_entries()
 
 
-def _tool_is_parent_only(name: str) -> bool:
-    """工具是否为主 agent 专属(子代理不可用)。
-
-    这些工具(todolist/security/hooks/computer_use/restart 等)不在子代理的
-    get_tools(config) 里,但全量注册在注册表中 —— 子代理直接调用时 name2tool
-    找不到,若不区分会报"未启用"诱导尝试启用。由 get_parent_only_tool_names
-    汇总(tools/__init__.py 的 is_sub 排除分支是单一事实来源)。
-    """
-    from uniclaw.tools.registry import get_parent_only_tool_names
-
-    return name in get_parent_only_tool_names()
-
-
-def _whitelist_of(task: AgentTask) -> set[str] | None:
-    """取子代理的工具白名单(agent_def.tools 声明),非白名单返回 None。
-
-    白名单是 AgentTask 的显式字段,直接读取。
-    """
-    wl = task.tool_whitelist
-    if isinstance(wl, (set, frozenset, list, tuple)):
-        return set(wl)
-    return None
-
-
 def _permission_desc(tc: dict) -> str:
     """生成权限请求的美观描述信息
 
@@ -1405,8 +1381,11 @@ class MultiAgent:
                     f'请先使用 {search_tools.name} 搜索 "{tc_name}" 来加载该工具,然后重试。'
                 )
             elif config.is_sub:
-                # 子代理专属判断: 主 agent 专属工具 / 白名单外工具
-                if _tool_is_parent_only(tc_name):
+                # 子代理专属判断: 主 agent 专属工具 / 白名单外工具。
+                # 判断函数来自 tools/registry,与嵌套执行(tools.call)共用。
+                from uniclaw.tools.registry import is_parent_only_tool, whitelist_of
+
+                if is_parent_only_tool(tc_name):
                     # 子代理直接调用主 agent 专属工具(如 todolist/hook/computer_use):
                     # 明确提示"主 agent 专属",而不是误导的"未启用"(会诱导尝试启用)
                     tool_resp_content = (
@@ -1414,7 +1393,7 @@ class MultiAgent:
                         f"子代理不可用,请交由父 agent 处理。"
                     )
                 else:
-                    _wl = _whitelist_of(task)
+                    _wl = whitelist_of(task)
                     if _wl is not None and tc_name not in _wl:
                         # 白名单子代理(如 kg-extract): 名单外明确提示白名单限制
                         tool_resp_content = (

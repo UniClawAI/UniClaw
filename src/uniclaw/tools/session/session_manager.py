@@ -105,11 +105,13 @@ class SessionManager:
         # 清理自由聊天的独立工作目录
         if is_free_chat and root_dir and root_dir.is_dir():
             shutil.rmtree(root_dir, ignore_errors=True)
-        # 清理该会话的 IPython 内核 —— 内核按会话前缀隔离,不清理会留到进程退出。
-        # 失败不阻断删除:内核是附属资源,清理不掉也不该让会话删不掉。
+        # 清理该会话的 IPython 内核与工具桥 —— 内核按会话前缀隔离,
+        # 不清理会留到进程退出。失败不阻断删除:内核是附属资源。
         try:
             from uniclaw.tools.ipython.kernel import IPythonKernelManager
+            from uniclaw.tools.ipython.tools import close_bridges_for_session
 
+            await close_bridges_for_session(session_id)
             failures = IPythonKernelManager.get_instance().stop_session_kernels(
                 session_id
             )
