@@ -49,7 +49,7 @@
 - 🔔 **Desktop notifications**: Windows/macOS/Linux notifications when tasks finish
 - 📝 **Plan mode**: Enter plan mode to design a solution first, then execute after you confirm it
 - 🔧 **Tool explanation mode**: Enabled via `/explain`; the AI explains its reason before each tool call, making the tool-call logic easy to understand and debug
-- 🐍 **IPython kernel**: A persistent Python execution environment where variables survive across calls, with magic commands and rich output
+- 🐍 **IPython kernel**: A persistent Python execution environment where variables survive across calls, with magic commands and rich output; code can call any built-in tool via `tools.call()`, keeping intermediate results out of the context for chained multi-step work — fewer tokens and faster
 - 🔤 **LSP language intelligence**: Language-Server-Protocol code intelligence — type diagnostics, go-to-definition, hover, references, and symbol outline, with built-in pyright/TypeScript/HTML/CSS servers, lazy startup, and crash auto-restart
 - 📝 **Batch file editing**: The `apply_patch` tool performs add/update/delete/move across multiple files in a single call using a standard patch text protocol, with three-level lenient context matching, CRLF handling, and rejection of binary files and paths escaping the workspace, plus `dry_run` preview
 - 🛠️ **Rich built-in tools**: file-system operations, Shell commands, web search, and the skill system, among others
@@ -1171,9 +1171,43 @@ A persistent Python execution environment; variables survive across calls and IP
 - **ipython_stop** — stop a kernel and release resources
 - **ipython_list_kernels** — list running kernels
 
+**Calling tools from code (`tools.call`)**
+
+`ipython_execute` injects a `tools` object into the kernel namespace, so code can call any UniClaw tool directly:
+
+```python
+import re
+
+# Call a tool; returns its text result
+r = tools.call("Bash", command="ls")
+
+# Chain MCP calls: search first, pick URLs from the hits, then extract each page
+hits = tools.call("tavily_tavily_search", query="MCP server practices", max_results=5)
+urls = re.findall(r"https?://[^\s)]+", hits)[:3]
+
+pages = []
+for u in urls:
+    page = tools.call("tavily_tavily_extract", urls=[u])
+    pages.append(page)
+
+# All the search/extract text stays inside the kernel — only this line reaches the model
+print(f"Extracted {len(pages)} pages, {sum(len(p) for p in pages)} chars total")
+
+# List callable tool names (returns list[str])
+names = tools.list()
+```
+
+Best for **batch work, chained calls, and narrowing large result sets** — intermediate results never enter the conversation context, which saves tokens and is faster. For a single call, calling the tool directly is faster than going through this layer.
+
+Tool-level failures (unknown tool, bad args, execution error) come back as `[TOOL_ERROR]: ...` text and **do not raise**, so code can retry with different args or another tool; only bridge failures (broken connection, excessive nesting) raise `RuntimeError`. When called from a sub-agent, the sub-agent's tool whitelist and parent-only restrictions still apply.
+
+> ⚠️ **You cannot** call the `ipython_*` family from code (`ipython_execute` / `ipython_inspect` / `ipython_vars` / `ipython_history` / `ipython_stop` / `ipython_start`) — the running kernel holds its own lock, so re-entering would deadlock. Such calls are rejected outright.
+
 > 💡 **Use cases**: a persistent environment for stateful multi-call work — data analysis, variable debugging, package management, and more. Kernel startup failures print detailed process status and diagnostics (written to a diagnostic file).
 
 > ⚠️ **Resources**: kernels hold system resources — call `ipython_stop` when you're done.
+
+> 🔒 **Isolation and interruption**: kernels are isolated per session (the same `kernel_id` in different sessions is a different kernel) and are reclaimed when the session is deleted. Execution can be interrupted (equivalent to Jupyter's stop button); the kernel becomes usable again immediately. A timeout or incomplete run reports failure honestly rather than a false "succeeded with no output".
 
 #### LSP language intelligence tools 🔤
 
@@ -1968,7 +2002,8 @@ UniClaw/
     │   │   ├── manager.py  # A2A manager (config persistence + service state)
     │   │   └── tools.py    # tool definitions (send/submit/get/cancel/add/list)
     │   └── ipython/        # IPython kernel (persistent Python env) 🐍
-    │       ├── kernel.py   # kernel manager (start/stop/execute/inspect)
+    │       ├── kernel.py   # kernel manager (start/stop/execute/interrupt/timeout semantics/inspect)
+    │       ├── bridge.py   # tool bridge: kernel code calls tools back through a localhost RPC
     │       └── tools.py    # tool definitions
     │
     ├── utils/              # utilities
@@ -1999,15 +2034,16 @@ UniClaw/
 
 The core/extended tool layering aligns with Anthropic's `defer_loading` pattern:
 
-- **Core tools** (17 + 1 meta-tool `search_tools`): always load full schemas — the stable prompt-cache prefix
+- **Core tools** (18 + 1 meta-tool `search_tools`): always load full schemas — the stable prompt-cache prefix
   - File system: `Read`, `Write`, `Edit`, `Glob`, `apply_patch`
   - Shell: `Bash`, `Grep`
   - Web: `webFetch`, `webSearch` (multi-platform, Exa by default)
   - Memory: `memory_save/delete/list/search`
   - Plan: `enter/exit_plan_mode`
   - Skill: `skill_suggest/read`
+  - Python: `ipython_execute` (kernel execution, including `tools.call` to invoke tools from code)
   - Meta-tool: `search_tools` (on-demand extended tool discovery)
-- **Extended tools** (186): not loaded initially; discovered on demand via `search_tools`
+- **Extended tools** (about 184 built in, plus MCP tools connected on demand): not loaded initially; discovered on demand via `search_tools`
   - BM25 search with Chinese/English keywords + semantic synonyms
   - **LRU + energy mechanism**: each extended tool starts with 30 energy points, -1 per dialogue round, restored to full on call/search-hit, evicted at zero; at most 25 extended tools loaded at once — beyond that, the lowest-energy LRU end is evicted
   - Search results auto-inject into the current task's available tools

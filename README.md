@@ -49,7 +49,7 @@
 - 🔔 **系统通知**: 支持 Windows/macOS/Linux 桌面通知,任务完成时自动提醒
 - 📝 **计划模式**: 支持进入计划模式进行任务规划,暂存方案后再执行
 - 🔧 **工具解释模式**: 通过 `/explain` 命令开启,AI 调用工具前会解释原因,便于理解和调试工具调用逻辑
-- 🐍 **IPython 内核**: 持久化 Python 交互式执行环境,变量跨调用保持,支持魔术命令和富文本输出
+- 🐍 **IPython 内核**: 持久化 Python 交互式执行环境,变量跨调用保持,支持魔术命令和富文本输出;代码中可用 `tools.call()` 直接调用任意内置工具,连续多步的中间结果留在代码里不进上下文,省 token 也更快
 - 🔤 **LSP 语言智能**: 基于 Language Server Protocol 的代码智能分析,支持类型诊断、跳转定义、悬停信息、查找引用和符号大纲,内置 pyright/TypeScript/HTML/CSS 语言服务器,懒启动、崩溃自动重启
 - 📝 **批量文件修改**: `apply_patch` 工具一次调用完成多个文件的读、增、改、删、移动,使用标准 patch 文本协议(Add/Update/Delete/Move),上下文行匹配三级宽松降级,契合 CRLF 文件,拒绝二进制文件与逃逸工作区的路径,支持 `dry_run` 预演
 - 🛠️ **丰富的工具集**: 内置文件系统操作、Shell 命令、网络搜索、技能系统等工具
@@ -1174,9 +1174,43 @@ UniClaw 提供了丰富的内置工具,AI 助手可以自动调用这些工具�
 - **ipython_stop** - 停止内核并释放资源
 - **ipython_list_kernels** - 列出所有运行中的内核
 
+**在代码里调用工具(`tools.call`)**
+
+`ipython_execute` 会把一个 `tools` 对象注入内核命名空间,代码中可直接调用任意 UniClaw 工具:
+
+```python
+import re
+
+# 调工具,返回其文本结果
+r = tools.call("Bash", command="ls")
+
+# 链式调用 MCP:先搜索,再从命中结果里挑出 URL 逐个抽取正文
+hits = tools.call("tavily_tavily_search", query="MCP server 实践", max_results=5)
+urls = re.findall(r"https?://[^\s)]+", hits)[:3]
+
+pages = []
+for u in urls:
+    page = tools.call("tavily_tavily_extract", urls=[u])
+    pages.append(page)
+
+# 搜索与抽取的全文都留在内核里,只有这一行回给模型
+print(f"共抽取 {len(pages)} 篇,合计 {sum(len(p) for p in pages)} 字符")
+
+# 查看可调用的工具名(返回 list[str])
+names = tools.list()
+```
+
+适合**批量处理、链式调用、在大结果集中取子集**这类场景——中间结果不进入对话上下文,既省 token 也更快。单次调用则直接调工具更快,无需绕这一层。
+
+工具层错误(工具不存在、参数错误、执行失败)以 `[TOOL_ERROR]: ...` 文本返回,**不抛异常**,代码里可据此换参数或换工具重试;只有桥接故障(连接断开、嵌套超深)才抛 `RuntimeError`。子代理调用时同样受其工具白名单与「主 agent 专属工具」限制。
+
+> ⚠️ **不能**在代码里调用 `ipython_*` 系列(`ipython_execute` / `ipython_inspect` / `ipython_vars` / `ipython_history` / `ipython_stop` / `ipython_start`)—— 内核执行期间持有该内核的锁,回调会死锁,会被直接拒绝。
+
 > 💡 **使用场景**：IPython 工具提供持久化执行环境,适合需要跨多次调用保持状态的场景,如数据分析、变量调试、包管理等。内核启动失败时会自动输出详细的进程状态和诊断信息(写入诊断文件),便于排查问题。
 
 > ⚠️ **资源管理**：IPython 内核会持续占用系统资源,用完后请调用 `ipython_stop` 关闭。
+
+> 🔒 **隔离与中断**：内核按会话隔离(不同会话的同名 `kernel_id` 互不影响),会话删除时自动回收。执行可被中断(等价于 Jupyter 的停止键),中断后内核立即恢复可用;超时或未完成会如实报错,不会误报「成功但无输出」。
 
 #### LSP 语言智能工具 🔤
 
@@ -1993,7 +2027,8 @@ UniClaw/
     │   │   ├── manager.py  # A2A 管理器(配置持久化 + 服务状态)
     │   │   └── tools.py    # 工具定义(send/submit/get/cancel/add/list)
     │   └── ipython/        # IPython 内核(持久化 Python 执行环境) 🐍
-    │       ├── kernel.py   # 内核管理器(启动/停止/执行/变量检查)
+    │       ├── kernel.py   # 内核管理器(启动/停止/执行/中断/超时与退出码语义/变量检查)
+    │       ├── bridge.py   # 工具桥:内核代码经 localhost RPC 回调父进程调工具
     │       └── tools.py    # 工具定义(start/execute/inspect/vars/history/stop/list)
     │
     ├── utils/              # 实用工具
@@ -2024,15 +2059,16 @@ UniClaw/
 
 采用核心/扩展工具分层架构,对齐 Anthropic 的 `defer_loading` 模式：
 
-- **核心工具** (17 个 + 1 个元工具 `search_tools`): 始终加载完整 schema,是 prompt 缓存的稳定前缀
+- **核心工具** (18 个 + 1 个元工具 `search_tools`): 始终加载完整 schema,是 prompt 缓存的稳定前缀
   - 文件系统: `Read`, `Write`, `Edit`, `Glob`, `apply_patch`
   - Shell: `Bash`, `Grep`
   - Web: `webFetch`(抓取网页), `webSearch`(多平台搜索, 默认 Exa)
   - 记忆: `memory_save/delete/list/search`
   - 计划: `enter/exit_plan_mode`
   - 技能: `skill_suggest/read`
+  - Python: `ipython_execute`(内核执行,含 `tools.call` 在代码里调工具)
   - 元工具: `search_tools`（按需发现和加载扩展工具）
-- **扩展工具** (186 个): 初始不加载,通过 `search_tools` 元工具按需发现
+- **扩展工具** (内置约 184 个,另有按需连接的 MCP 工具): 初始不加载,通过 `search_tools` 元工具按需发现
   - 基于 BM25 算法搜索,支持中英文关键词 + 语义同义词
   - **LRU + 能量机制**: 每个扩展工具初始 30 点能量,每轮对话 -1,被调用或搜索命中恢复满能量,归零自动卸载;最多同时加载 25 个扩展工具,超出时按 LRU 顺序淘汰能量最低者
   - 搜索结果自动注入到当前任务的可用工具集
