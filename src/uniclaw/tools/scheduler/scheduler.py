@@ -60,6 +60,28 @@ CRON_FIELD_COUNT = 5
 CRON_FORMAT_HINT = "有效格式: 5 字段 '分 时 日 月 周',如 '0 9 * * *'(每天 9:00)、'*/5 * * * *'(每 5 分钟)"
 
 
+def _first_run_base(task: Task) -> datetime | None:
+    """任务首次调度的基准时刻(创建/配置更新时间中最晚的一个)。
+
+    首次执行(尚无 last_run)以它为基准计算下一个 cron 时刻,而不是以当前
+    时刻为基准 —— 后者每个 tick 都往后推移,任务将永远不触发。基准取
+    "最晚时间戳"的原因: update 把 updated 改晚后,若仍按 created 的旧基准
+    算,下一个 cron 时刻可能早已过去,更新完立刻多跑一次。
+
+    没有任何时间戳的遗留任务返回 None,由调用方决定兜底策略。
+
+    Args:
+        task: 定时任务对象。
+
+    Returns:
+        datetime | None: 基准时刻;任务既无 updated 也无 created 时返回 None。
+    """
+    stamps = [s for s in (task.updated, task.created) if s]
+    if not stamps:
+        return None
+    return max(datetime.fromisoformat(s) for s in stamps)
+
+
 def _never_fires_reason(fields: list[str]) -> str:
     """解释为什么该 Cron 组合永不触发,返回 '(...)' 形式的原因;无法判定时返回空串。"""
     day_f, month_f = fields[2], fields[3]
@@ -326,9 +348,16 @@ class Scheduler:
 
             try:
                 if task.last_run is None:
-                    # 首次运行,计算上一次应该运行的时间
-                    prev_time = cron.get_prev(datetime)
-                    should_run = prev_time <= now
+                    # 首次执行不提前触发:从注册/最近一次配置更新时刻起算,
+                    # 等到下一个 cron 时刻才跑。之前用 get_prev() 判定必然
+                    # 到期,导致任务创建或调度器重启后立刻多跑一次
+                    base = _first_run_base(task)
+                    if base is None:
+                        # 无任何时间戳的遗留任务:无从判断激活时刻,
+                        # 视为到期,执行一次后由 last_run 接管后续调度
+                        should_run = True
+                    else:
+                        should_run = cron.get_next(datetime, start_time=base) <= now
                 else:
                     last_dt = datetime.fromisoformat(task.last_run)
                     next_time = cron.get_next(datetime, start_time=last_dt)

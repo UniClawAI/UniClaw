@@ -232,13 +232,27 @@ class TestSchedulerExecution:
         assert tasks[0]["last_run"] == now_str
 
     @pytest.mark.asyncio
-    async def test_first_run_immediately(self, scheduler):
-        task = scheduler.add_task("", "* * * * *", self.ACTION_OK)
+    async def test_first_run_waits_for_next_cron(self, scheduler):
+        """新建任务不立即执行,要等到注册时刻之后的下一个 cron 时刻。"""
+        scheduler.add_task("", "* * * * *", self.ACTION_OK)
 
         await scheduler._check_and_run_tasks()
 
         tasks = scheduler.list_tasks()
-        assert tasks[0]["last_run"] is not None
+        assert tasks[0]["last_run"] is None
+
+    @pytest.mark.asyncio
+    async def test_first_run_after_activation_passed_cron(self, scheduler):
+        """注册时刻早于下一个 cron 时刻时(已过一分钟),应正常触发。"""
+        task = scheduler.add_task("", "* * * * *", self.ACTION_OK)
+        past = (datetime.now() - timedelta(minutes=1)).isoformat(timespec="seconds")
+        scheduler._tasks[task.id].created = past
+        scheduler._tasks[task.id].updated = past
+        scheduler.save_config()
+
+        await scheduler._check_and_run_tasks()
+
+        assert scheduler.list_tasks()[0]["last_run"] is not None
 
     @pytest.mark.asyncio
     async def test_disabled_task_skipped(self, scheduler):
@@ -265,15 +279,22 @@ class TestSchedulerExecution:
     async def test_last_run_uses_real_execution_time(self, scheduler):
         """last_run 是实际执行时刻,不是注册时刻。"""
         task = scheduler.add_task("", "* * * * *", self.ACTION_OK)
-        created = task.created
         assert task.last_run is None
+        # 注册时刻回拨到 2 分钟前,确保 cron 时刻已过、任务到期可执行
+        past = (datetime.now() - timedelta(minutes=2)).isoformat(timespec="seconds")
+        scheduler._tasks[task.id].created = past
+        scheduler._tasks[task.id].updated = past
+        scheduler.save_config()
 
-        await asyncio.sleep(1)
+        before = datetime.now().replace(microsecond=0)
         await scheduler._check_and_run_tasks()
 
         last_run = scheduler.list_tasks()[0]["last_run"]
         assert last_run is not None
-        assert last_run != created
+        # 执行时刻应在本次检查前后,而不是被回拨的注册时刻(秒级时间戳,
+        # 同一秒内注册即执行时不能用 != 比较)
+        assert datetime.fromisoformat(last_run) >= before
+        assert last_run != past
 
 
 class TestLastRunSemantics:
