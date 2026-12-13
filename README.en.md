@@ -706,6 +706,7 @@ UniClaw ships a rich set of slash commands (`/command`) for managing system feat
 
 **Cron format:**
 - `minute hour day month weekday` — standard 5-field cron, 1-minute granularity
+- A new task does not run immediately: its first run is the next cron match after the creation time (creating `0 9 * * *` at 10:00 first runs at 9:00 the next day)
 - Examples: `0 * * * *` every hour, `*/5 * * * *` every 5 minutes, `0 9 * * *` daily at 9:00, `0 9 * * 1-5` weekdays at 9:00
 
 **Action types:**
