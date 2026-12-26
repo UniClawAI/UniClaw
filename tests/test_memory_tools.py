@@ -1,4 +1,7 @@
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import pytest
 
 from uniclaw.tools.base import ToolRuntime
 from uniclaw.tools.memory.memory import Memory
@@ -93,3 +96,45 @@ def test_memory_save_rejects_confidence_out_of_range(monkeypatch, tmp_path):
     )
     assert "[TOOL_ERROR]" not in ok
     assert "保存成功" in ok or "已保存" in ok
+
+
+@pytest.mark.asyncio
+async def test_cmd_memory_keyword_search_awaits_ai_select(monkeypatch, tmp_path):
+    """`/memory <关键词>` 必须 await ai_select_memories,否则拿到的是协程对象。"""
+    from uniclaw.commands.memory import cmd_memory
+    from uniclaw.tools.memory.memory import Memory
+
+    monkeypatch.setattr(
+        "uniclaw.tools.memory.memory.get_app_dir",
+        lambda scope: tmp_path / scope,
+    )
+    mock_config = SimpleNamespace(
+        current_agent=SimpleNamespace(session=SimpleNamespace(root_dir=tmp_path)),
+        root_dir=tmp_path,
+    )
+    Memory(
+        name="python-style",
+        description="Python 风格",
+        content="使用 4 空格缩进",
+        scope=tmp_path,
+    ).save_memory()
+
+    fake_hit = {
+        "type": "user",
+        "name": "python-style",
+        "description": "Python 风格",
+        "confidence": 1.0,
+        "source": "user",
+        "scope": "project",
+        "freshness_text": "",
+    }
+    with patch(
+        "uniclaw.tools.memory.context.ai_select_memories",
+        new_callable=AsyncMock,
+        return_value=[fake_hit],
+    ) as select:
+        handled = await cmd_memory("Python 风格", mock_config)
+
+    assert handled is True
+    select.assert_awaited_once()
+    assert select.await_args.args[0] == "Python 风格"
