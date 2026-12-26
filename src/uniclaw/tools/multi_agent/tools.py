@@ -44,28 +44,23 @@ async def subagent_create(
         >>> subagent_check_result("task2")           # 再读下一轮
         >>> subagent_close("task2")                  # 结束协作时显式关闭
     """
-    from uniclaw.agent import MultiAgent
+    from uniclaw.agent import AgentStatus, MultiAgent
+    from uniclaw.tools.multi_agent.spawn import spawn_sub_agent
 
     config = tool_runtime.config
-    # 创建多智能体管理器实例
+    # 创建多智能体管理器实例(同步等待时用它 wait)
     mgr = MultiAgent.get_instance()
-    # 创建子智能体配置(tool_call_id 用于前端把子代理事件关联回本次工具块)
-    sub_config = config.create_sub_config(
-        name=name, prompt=prompt, tool_call_id=tool_runtime.tool_call_id
-    )
-    # 启动子智能体任务,配置系统提示、智能体定义和隔离模式等参数
     root_dir = config.root_dir
-    task = await mgr.start_sub_agent(
-        user_message=prompt,
-        config=sub_config,
-        system_prompt=None,
+    # 统一走 spawn 层(tool_call_id 用于前端把子代理事件关联回本次工具块)
+    task = await spawn_sub_agent(
+        parent_config=config,
+        prompt=prompt,
+        name=name,
         agent_def=load_agent_definitions(root_dir).get(subagent_type),
+        tool_call_id=tool_runtime.tool_call_id,
+        wait=wait,
         isolation=isolation,
-        inherit_events=wait,
-        notify_parent=not wait,
-        keep_alive=not wait,
     )
-    from uniclaw.agent import AgentStatus
 
     # 检查任务启动是否失败,如果失败则返回错误信息
     if task.status == AgentStatus.FAILED:

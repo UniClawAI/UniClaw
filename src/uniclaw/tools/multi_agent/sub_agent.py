@@ -17,9 +17,19 @@ from uniclaw.tools.monitor.tools import (
     monitor_clear,
 )
 from uniclaw.tools.skill.tools import skill_suggest, skill_read
+from uniclaw.tools.memory.tools import (
+    memory_save,
+    memory_delete,
+    memory_list,
+    memory_search,
+)
+from uniclaw.tools.session.tools import session_list, session_detail
 from uniclaw.tools.web import webFetch
 from uniclaw.tools.search import webSearch
 from uniclaw.utils.frontmatter import parse_frontmatter
+
+# 内置记忆整理技能的默认名(定义见 tools/skill/builtin/memory_organize.py)
+ORGANIZE_SKILL_NAME = "memory-organize"
 
 
 @dataclass
@@ -223,6 +233,31 @@ def get_builtin_agent_definitions() -> Dict[str, AgentDefinition]:
                 "8. 为每个实体和关系提供 confidence 置信度(0.0~1.0): 文本中明确陈述的给 0.9~1.0,间接推断的给 0.6~0.8,不确定的给 0.3~0.5"
             ),
             tools=[Read.name, ConvertToMarkdown.name, ReadMedia.name, Glob.name, Grep.name],
+            source="built-in",
+        ),
+        "memory-organizer": AgentDefinition(
+            name="memory-organizer",
+            description="后台记忆整理:合并重复、删除过时、从近期会话挖掘值得长期保存的内容。",
+            system_prompt=(
+                f"你是记忆整理助手。使用 {memory_list.name} / {memory_search.name} 查看现有记忆,"
+                f"合并重复、删除过时条目,再从 {session_list.name} / {session_detail.name} 查看近期会话,"
+                f"用 {memory_save.name} 提取值得长期保存的内容。\n"
+                "完成后用一段纯文本简明汇报:合并了几组、删除了几条、新增了几条。"
+                "这段汇报会被直接展示给用户,不要输出标题、表格或列表符号,控制在两行以内。\n"
+                f"如需更详细的整理步骤,可调用 {skill_read.name}"
+                f'(skill_name="{ORGANIZE_SKILL_NAME}") 查看完整说明。'
+            ),
+            tools=[
+                Read.name,
+                Glob.name,
+                Grep.name,
+                memory_save.name,
+                memory_delete.name,
+                memory_list.name,
+                memory_search.name,
+                session_list.name,
+                session_detail.name,
+            ],
             source="built-in",
         ),
     }

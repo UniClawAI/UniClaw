@@ -44,6 +44,7 @@
 - 🛡️ **Infinite-loop detection**: Detects consecutive identical tool calls (using result fingerprints to tell "spinning in place" from "making progress every step"), breaks the loop, and steers toward a different strategy
 - ✂️ **Output truncation detection**: Uses `finish_reason` (length/max_tokens) to detect when LLM output hit the length cap and got truncated, and warns that content/tool args may be incomplete; when tool arg parsing fails it distinguishes "truncated generation" from "corrupted args", with clear guidance to retry in chunks or raise `max_tokens`
 - 💾 **Auto-save**: Sessions persist automatically at conversation end; the memory system periodically reviews sessions and extracts long-term knowledge
+- 🧹 **Periodic memory organization**: checked at the end of every turn — when a project's last cleanup is more than 5 days old, the AI is prompted to start a background `memory-organizer` sub-agent (merges duplicates, drops stale entries and mines recent sessions) and reports the result to the user when done (interval configurable via `memory_organize_interval_days`; each project is timed independently, state kept in `~/.UniClaw/memory/organize_state.json`)
 - 🗄️ **Session archive**: Archive a session with one click from its context menu to the archive section, keeping the sidebar tidy without losing history; archived sessions can be restored or opened anytime
 - 🪝 **Hook system**: Event-driven shell command hooks for session and tool lifecycle events
 - 🔔 **Desktop notifications**: Windows/macOS/Linux notifications when tasks finish
@@ -429,6 +430,7 @@ docker run -d --name uniclaw \
 | `EXA_API_KEY` | Exa API key (semantic search engine, preferred by webSearch) | empty | `exa-xxx` |
 | `max_agent_depth` | Max nested agent depth | `2` | `1`-`5` |
 | `permission_timeout` | Permission dialog timeout (seconds) | `300` | `60`-`600` |
+| `memory_organize_interval_days` | Periodic memory organization interval (days), timed per project; `0` disables | `5` | `3`, `30`, `0` |
 | `trusted_ips` | Trusted IP list (skip WebUI login auth) | `[]` | `["192.168.1.100"]` |
 
 **Provider config example:**
@@ -1952,7 +1954,7 @@ UniClaw/
     │   ├── skill/          # skill system (loading/execution/builtin skills)
     │   ├── multi_agent/    # multi-agent (async + worktree isolation + tool whitelist)
     │   ├── mcp/            # MCP integration 🔌
-    │   ├── memory/         # memory system (FTS5 search + auto-organize + auto-save) 🧠
+    │   ├── memory/         # memory system (FTS5 search + auto-organize + auto-save + periodic cleanup) 🧠
     │   ├── knowledge/      # knowledge graph (entity/relation + auto-extract + visualization) 🗺️
     │   │   ├── __init__.py
     │   │   ├── graph.py    # core graph class (SQLite + FTS5)
@@ -2704,6 +2706,7 @@ Created automatically on first use.
 
 A: Mostly automatic, but you can manage it:
 - **Auto-loading**: the AI retrieves relevant memories from the conversation
+- **Periodic cleanup**: checked at the end of every turn — once a project is more than 5 days past its last cleanup, the AI is prompted to start a background `memory-organizer` sub-agent and reports the result when done. Each project is timed independently, the interval is `memory_organize_interval_days` (`0` disables it), and `/memory-organize` triggers it manually at any time
 - **Manual save**: `memory_save`
 - **View**: `memory_list`
 - **Delete**: `memory_delete`

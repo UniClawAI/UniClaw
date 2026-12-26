@@ -1702,6 +1702,29 @@ class MultiAgent:
         except Exception as e:
             await warn("保存记忆失败", config, e)
 
+    async def _maybe_inject_organize_prompt(
+        self, task: AgentTask, config: AppConfig
+    ) -> bool:
+        """回合即将收尾时检查是否需要记忆整理,到期则注入 [system] 提示。
+
+        注入的提示让主 agent 自己通过 subagent_create(wait=False) 启动
+        memory-organizer 子代理(标准异步子代理路径:完成后 [child_agent] 唤醒
+        主 agent 读取结果并向用户汇报)。
+
+        Returns:
+            bool: 注入了提示返回 True(调用方应 continue 让主 agent 处理)。
+        """
+        from uniclaw.tools.memory.organize import claim_organize_prompt
+
+        if config.is_sub or task.cancel_event.is_set():
+            return False
+        prompt = claim_organize_prompt(config)
+        if not prompt:
+            return False
+        task.user_queue.put_nowait(prompt)
+        await task.drain_user_queue(self, config)
+        return True
+
     async def _run_cleanup(self, task, config: AppConfig):
         """设置最终状态,触发 SESSION_END 钩子,保存会话和记忆,发送 EndEvent。"""
         if task.status == AgentStatus.RUNNING:
@@ -1723,7 +1746,9 @@ class MultiAgent:
                 parent_config.sub_configs.remove(config)
             except ValueError:
                 pass
-        if not config.is_sub:
+        if config.is_sub:
+            running_subs = []
+        else:
             await run_hooks(
                 HookEvent.SESSION_END,
                 {"status": task.status, "depth": config.depth},
@@ -1733,11 +1758,12 @@ class MultiAgent:
             # 异步保存,不阻塞(完成后发 SessionSavedEvent)
             asyncio.create_task(self._save_session(config))
             asyncio.create_task(self._save_memory(config))
+            running_subs = config.get_running_subs()
         # 主 agent: 有正在运行的 subagent 时不发 EndEvent,等它们完成
         # WAITING/PENDING 状态的子代理不等待(下一轮对话可能被唤醒)
-        if not config.is_sub and config.has_running_subs():
+        if running_subs:
             await info(
-                f"主 agent 已结束,等待 {len(config.get_running_subs())} 个子代理完成...",
+                f"主 agent 已结束,等待 {len(running_subs)} 个子代理完成...",
                 config,
             )
             return
@@ -1790,21 +1816,15 @@ class MultiAgent:
             await self.send_event_to_user(EndEvent(depth=config.depth), config)
             raise
 
-    async def _run(
-        self,
-        user_message: str | list[dict[str, Any]],
-        system_message: Optional[str] = None,
-        config: AppConfig = None,
-        allowed_tools: list[Tool] | None = None,
-    ):
-        task = config.current_agent
-        turn_ts = await self._run_init(user_message, config)
-        if turn_ts is None:
-            return
+    async def _create_turn_checkpoint(
+        self, task: AgentTask, config: AppConfig, user_message, turn_ts: int
+    ) -> None:
+        """为一次用户可见回合创建 Git 检查点。
 
-        # 自动创建 Git 检查点(使用用户消息的文本部分作为描述)。
-        # 传入 _run_init 返回的 turn 时间戳,使 checkpoint 时间 == 消息
-        # created_at(同一来源),回退"删除消息并跳回当时"精确命中。
+        使用用户消息的文本部分作为描述;传入 _run_init 返回的 turn 时间戳,
+        使 checkpoint 时间 == 消息 created_at(同一来源),回退"删除消息并
+        跳回当时"精确命中。
+        """
         await self.send_event_to_user(CheckpointStartEvent(), config)
         try:
             await create_checkpoint(
@@ -1825,6 +1845,24 @@ class MultiAgent:
             # 正常/失败/被取消都必须发 CheckpointEndEvent,stop 前端 spinner。
             # CheckpointEndEvent 无 return_event,经 put_nowait 入队,取消状态下也不会丢。
             await self.send_event_to_user(CheckpointEndEvent(), config)
+
+    async def _run(
+        self,
+        user_message: str | list[dict[str, Any]],
+        system_message: Optional[str] = None,
+        config: AppConfig = None,
+        allowed_tools: list[Tool] | None = None,
+    ):
+        task = config.current_agent
+        turn_ts = await self._run_init(user_message, config)
+        if turn_ts is None:
+            return
+
+        # 子代理一律不建检查点:checkpoint 会对整个仓库 git stash,
+        # 子代理(尤其后台/并行的)不该碰用户的未提交改动;检查点只服务于
+        # 用户可见回合的回退,子代理回合不在回退链上。
+        if not config.is_sub:
+            await self._create_turn_checkpoint(task, config, user_message, turn_ts)
         if system_message is None:
             system_message = await build_system_prompt(config)
         # 使用核心工具(约 15 个)+ search_tools,扩展工具按需加载
@@ -2026,8 +2064,10 @@ class MultiAgent:
                 task.user_queue.put_nowait(msg)
                 content = await task.drain_user_queue(self, config)
                 continue
-            else:
-                break
+            # ── 周期记忆整理到期提示:注入 [system] 让主 agent 自己启动整理子代理 ──
+            if await self._maybe_inject_organize_prompt(task, config):
+                continue
+            break
 
         await self._run_cleanup(task, config)
         return

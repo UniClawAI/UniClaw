@@ -91,6 +91,8 @@ class AppConfig:
     google_news_ceid: str = ""  # Google News ceid (如 CN:zh)
     max_agent_depth: int = 2
     permission_timeout: int = 300
+    # 后台记忆整理间隔(天):每个项目(按 root_dir 区分)各自计时,<=0 关闭
+    memory_organize_interval_days: int = 5
     trusted_ips: list[str] = field(default_factory=list)  # 可信 IP 列表,跳过登录认证
     permission_mode: str = Permissions.AUTO  # 权限模式(auto/manual/accept-all/plan)
 
