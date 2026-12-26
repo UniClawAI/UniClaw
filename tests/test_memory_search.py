@@ -193,6 +193,61 @@ def test_bm25_ai_fallback(monkeypatch, tmp_path):
     mock_ai.assert_called_once()
 
 
+def test_semantic_and_keyword_results_are_comparable(monkeypatch, tmp_path):
+    """语义命中与关键词命中两路分数不可比时,应能同时进入结果并合理排序。
+
+    场景: 关键词命中 1 条, 语义命中 1 条(不含 bm25_score)。若按旧公式
+    bm25×0.5 + 置信度×近期性×0.5, 语义命中的 bm25 部分恒为 0, 得分天然
+    低于关键词命中。RRF 按两路排名融合后,两路各自的 top-1 分数相同。
+    """
+    import time
+
+    monkeypatch.setattr(
+        "uniclaw.tools.memory.memory.get_app_dir",
+        lambda scope: tmp_path / scope,
+    )
+    mock_config = _make_config(tmp_path)
+    _seed_memories(tmp_path, mock_config)
+
+    # 语义命中 test-semantic-only(手动构造,不经过 FTS)
+    semantic_path = tmp_path / "test-semantic-only.md"
+    semantic_path.write_text("x", encoding="utf-8")
+    semantic_hit = {
+        "name": "test-semantic-only",
+        "description": "语义命中",
+        "type": "user",
+        "scope": "user",
+        "content": "只在语义搜索里返回",
+        "filename": semantic_path,
+        "mtime_s": time.time(),
+        "freshness_text": "",
+        "confidence": 1.0,
+        "source": "user",
+        "memory": SimpleNamespace(
+            name="test-semantic-only",
+            filename=semantic_path,
+            touch_last_used=lambda: None,
+        ),
+    }
+
+    with patch(
+        "uniclaw.tools.memory.tools.ai_select_memories",
+        new_callable=AsyncMock,
+        return_value=[semantic_hit],
+    ):
+        result = asyncio.run(
+            memory_search.func(
+                query="Python 风格",
+                max_results=5,
+                tool_runtime=ToolRuntime(config=mock_config),
+            )
+        )
+
+    # 关键词命中的 python-style 与语义命中的 test-semantic-only 都应在结果里
+    assert "python-style" in result
+    assert "test-semantic-only" in result
+
+
 # ── 空 query 前置校验 ─────────────────────────────────────
 
 

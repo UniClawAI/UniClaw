@@ -9,6 +9,15 @@ from uniclaw.tools.memory.context import ai_select_memories, memory_freshness_te
 from uniclaw.utils.constants import TOOL_ERROR
 from .memory import Memory, MemorySource, MemoryType, Scope
 
+# RRF(Reciprocal Rank Fusion)常数: 分数 = sum(1 / (RRF_K + rank))
+RRF_K = 60
+
+
+def _recency(mtime_s: float, now: float) -> float:
+    """按文件修改时间衰减的近期性因子(半衰期 ≈ 21 天)。"""
+    age_days = max(0, (now - mtime_s) / 86400)
+    return math.exp(-age_days / 30)
+
 
 @tool
 def memory_save(
@@ -260,7 +269,6 @@ async def memory_search(query: str, max_results: int, tool_runtime: ToolRuntime 
     path_to_memory = {str(m.filename.resolve()): m for m in memories}
     keyword_results = []
     if fts_hits:
-        max_score = fts_hits[0]["score"] if fts_hits[0]["score"] > 0 else 1.0
         for hit in fts_hits:
             memory = path_to_memory.get(hit["path"])
             if not memory:
@@ -270,7 +278,6 @@ async def memory_search(query: str, max_results: int, tool_runtime: ToolRuntime 
             except OSError:
                 # 并发删除: 记忆文件已消失,跳过此条
                 continue
-            bm25_norm = hit["score"] / max_score if max_score > 0 else 0.0
             keyword_results.append(
                 {
                     "name": memory.name,
@@ -284,7 +291,6 @@ async def memory_search(query: str, max_results: int, tool_runtime: ToolRuntime 
                     "confidence": memory.confidence,
                     "source": memory.source,
                     "memory": memory,
-                    "bm25_score": bm25_norm,
                     "snippet": hit.get("snippet", ""),
                 }
             )
@@ -304,27 +310,27 @@ async def memory_search(query: str, max_results: int, tool_runtime: ToolRuntime 
             )
             ai_results = []
 
-    # 合并两种搜索结果,按文件名去重
-    seen = set()
-    results = []
-    for r in keyword_results + ai_results:
-        if r["filename"] not in seen:
-            seen.add(r["filename"])
-            results.append(r)
-
-    if not results:
+    if not keyword_results and not ai_results:
         return "未找到匹配的记忆。"
 
-    # 按 BM25 × 0.5 + 置信度 × 近期性 × 0.5 综合排序
+    # 两路检索的分数不可比: FTS 的归一化 BM25 在 [0,1], AI 命中没有 bm25_score
+    # (恒为 0)。直接加权相加会让关键词命中天然压过语义命中, max_results 小时
+    # AI 结果可能全被挤掉。改用 RRF(按各路排名融合)消除量纲差异: 两路都命中的
+    # 条目分最高, 其次是在任一路排名靠前的; 再与置信度 × 近期性各占一半排序。
     now = time.time()
-    for r in results:
-        age_days = max(0, (now - r["mtime_s"]) / 86400)
-        recency = math.exp(-age_days / 30)  # 半衰期 ≈ 21 天
-        bm25_part = r.get("bm25_score", 0.0)
-        cr_part = r.get("confidence", 1.0) * recency
-        r["_rank"] = bm25_part * 0.5 + cr_part * 0.5
-    results.sort(key=lambda r: r["_rank"], reverse=True)
-    results = results[:max_results]
+    fused: dict[Path, dict] = {}
+    for channel in (keyword_results, ai_results):
+        for rank, r in enumerate(channel):
+            entry = fused.setdefault(r["filename"], {**r, "_rrf": 0.0})
+            entry["_rrf"] += 1.0 / (RRF_K + rank)
+    max_rrf = max((r["_rrf"] for r in fused.values()), default=0.0)
+    for r in fused.values():
+        rrf_part = r["_rrf"] / max_rrf if max_rrf > 0 else 0.0
+        cr_part = r.get("confidence", 1.0) * _recency(r["mtime_s"], now)
+        r["_rank"] = rrf_part * 0.5 + cr_part * 0.5
+    results = sorted(fused.values(), key=lambda r: r["_rank"], reverse=True)[
+        :max_results
+    ]
 
     # 为返回的记忆条目更新 last_used_at
     for r in results:
