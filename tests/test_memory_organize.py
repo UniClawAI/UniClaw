@@ -68,7 +68,8 @@ def test_project_key_normalizes_windows_path():
 
 
 def test_is_due_no_record():
-    assert org.is_due({}, "k", 7) is True
+    """从未记录过的项目(如新建文件夹)不算到期 —— 首次只写计时起点。"""
+    assert org.is_due({}, "k", 7) is False
 
 
 def test_is_due_within_interval():
@@ -91,8 +92,12 @@ def test_is_due_disabled_by_non_positive_interval():
 def test_is_due_isolated_per_project():
     """一个项目整理过,不能影响另一个项目的计时。"""
     now = datetime(2026, 12, 8, 12, 0, 0)
-    state = {"a": (now - timedelta(days=1)).isoformat()}
+    state = {
+        "a": (now - timedelta(days=1)).isoformat(),
+        "b": (now - timedelta(days=8)).isoformat(),
+    }
     assert org.is_due(state, "b", 7, now=now) is True
+    assert org.is_due(state, "a", 7, now=now) is False
 
 
 # ── 记录时间 ─────────────────────────────────────────────
@@ -117,7 +122,15 @@ def test_record_organized_writes_completion_time(state_dir):
 # ── 触发条件 ─────────────────────────────────────────────
 
 
-def test_should_organize_true_when_never_organized(state_dir):
+def test_should_organize_false_for_brand_new_project(state_dir):
+    """新项目(无状态记录)不提示整理,第一次见到只记录计时起点。"""
+    assert org.should_organize(_config()) is False
+
+
+def test_should_organize_true_after_interval_since_baseline(state_dir):
+    """记录过计时起点且满间隔后,到期提示整理。"""
+    key = org.project_key(Path("/tmp/proj"))
+    org.save_state({key: (datetime.now() - timedelta(days=8)).isoformat()})
     assert org.should_organize(_config()) is True
 
 
@@ -153,6 +166,8 @@ def test_organize_prompt_none_when_not_due(state_dir):
 
 
 def test_organize_prompt_mentions_async_subagent(state_dir):
+    key = org.project_key(Path("/tmp/proj"))
+    org.save_state({key: (datetime.now() - timedelta(days=8)).isoformat()})
     prompt = org.organize_prompt(_config())
     assert prompt is not None
     assert "[system]" in prompt
@@ -163,8 +178,18 @@ def test_organize_prompt_mentions_async_subagent(state_dir):
     assert "child_agent" in prompt and "subagent_close" in prompt
 
 
+def test_claim_organize_prompt_records_baseline_for_new_project(state_dir):
+    """新项目第一次 claim 只写计时起点,不弹提示;之后再判也不立即到期。"""
+    config = _config()
+    assert org.claim_organize_prompt(config) is None
+    assert org.project_key(config.root_dir) in org.load_state()
+    assert org.claim_organize_prompt(config) is None
+
+
 def test_claim_organize_prompt_records_and_stops_repeats(state_dir):
-    """claim 一次即记录触发时刻,同一周期内再调用返回 None。"""
+    """到期 claim 返回提示并刷新触发时刻,同一周期内再调用返回 None。"""
+    key = org.project_key(Path("/tmp/proj"))
+    org.save_state({key: (datetime.now() - timedelta(days=8)).isoformat()})
     config = _config()
     assert org.claim_organize_prompt(config) is not None
     # 已记录,立刻再判不再到期

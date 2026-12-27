@@ -8,7 +8,7 @@
 """
 
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -69,6 +69,13 @@ def reset_counter():
 async def test_organize_subagent_runs_end_to_end(state_dir, tmp_path, monkeypatch):
     config = _main_config(tmp_path, monkeypatch)
     key = org.project_key(tmp_path)
+
+    # 0) 新项目第一次见到只写计时起点,不提示;模拟满 5 天后才到期
+    assert org.claim_organize_prompt(config) is None
+    state = org.load_state()
+    assert key in state
+    state[key] = (datetime.now() - timedelta(days=6)).isoformat(timespec="seconds")
+    org.save_state(state)
 
     # 1) 到期 → organize_prompt 生成 [system] 提示(含启动方式)
     prompt = org.organize_prompt(config)

@@ -90,13 +90,14 @@ def is_due(
         now: 当前时刻,测试可注入。
 
     Returns:
-        bool: 到期返回 True;从未整理过也视为到期。
+        bool: 到期返回 True;从未记录过的项目(新建文件夹等)不算到期 ——
+        第一次见到时只记录计时起点,满一个间隔后才会开始提示。
     """
     if interval_days <= 0:
         return False
     raw = state.get(key)
     if not raw:
-        return True
+        return False
     try:
         last = datetime.fromisoformat(raw)
     except ValueError:
@@ -105,10 +106,12 @@ def is_due(
 
 
 def record_organized(config: AppConfig, now: datetime | None = None) -> None:
-    """记录本次整理已触发:把当前时刻写入该项目的状态条目。
+    """记录该项目的计时起点(或本次整理触发时刻)。
 
-    在注入提示时调用(而不是等子代理启动后)—— 注入即视为本周期已触发,
-    避免主 agent 未响应时每回合都重复注入提示。
+    调用时机有两处:
+    - 注入整理提示时(而不是等子代理启动后)—— 注入即视为本周期已触发,
+      避免主 agent 未响应时每回合都重复注入提示;
+    - 首次见到一个新项目时 —— 写入计时起点, 让新项目满一个间隔后才开始提示。
     """
     state = load_state()
     state[project_key(config.root_dir)] = (now or datetime.now()).isoformat(
@@ -152,9 +155,16 @@ def organize_prompt(config: AppConfig) -> str | None:
 def claim_organize_prompt(config: AppConfig) -> str | None:
     """到期则返回提示并记录本次触发时刻,否则返回 None。
 
+    首次见到该项目(状态文件里没有它的记录, 如刚建的文件夹)时,
+    只记录计时起点并返回 None —— 新项目不该一上来就被提示"超过 5 天没整理"。
     供主循环一次调用同时完成"是否到期 + 记录时间":记录放在注入同一处,
     避免调用方漏掉 record_organized 导致每回合重复注入。
     """
+    state = load_state()
+    key = project_key(config.root_dir)
+    if key not in state:
+        record_organized(config)
+        return None
     prompt = organize_prompt(config)
     if prompt is None:
         return None
