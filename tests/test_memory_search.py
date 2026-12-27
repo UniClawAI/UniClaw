@@ -269,3 +269,25 @@ def test_memory_search_whitespace_query(tmp_path):
     )
     assert "TOOL_ERROR" in result
     assert "不能为空" in result
+
+
+def test_memory_search_max_results_has_default(tmp_path):
+    """max_results 应有默认值 5, 漏传时不报参数错误也不经 required 约束。"""
+    schema = memory_search.parameters
+    assert "max_results" not in schema["required"]
+    assert schema["properties"]["max_results"]["default"] == 5
+
+    # 不传 max_results 也能正常执行
+    mock_config = _make_config(tmp_path)
+    with patch(
+        "uniclaw.tools.memory.tools.ai_select_memories",
+        new_callable=AsyncMock,
+        return_value=[],
+    ):
+        result = asyncio.run(
+            memory_search.func(
+                query="不存在的关键词",
+                tool_runtime=ToolRuntime(config=mock_config),
+            )
+        )
+    assert "TOOL_ERROR" not in result

@@ -222,13 +222,15 @@ def memory_list(scope: Scope, tool_runtime: ToolRuntime = None):
 
 
 @tool
-async def memory_search(query: str, max_results: int, tool_runtime: ToolRuntime = None) -> str:
+async def memory_search(
+    query: str, max_results: int = 5, tool_runtime: ToolRuntime = None
+) -> str:
     """
     搜索记忆条目(FTS5 全文检索 + AI 语义补充,按相关性与置信度综合排序)。
 
     Args:
         query: 搜索关键词,在记忆的名称、描述、内容中匹配。
-        max_results: 最多返回的条数。
+        max_results: 最多返回的条数,默认 5。
 
     Returns:
         str: 格式化的搜索结果;无匹配时返回提示。
