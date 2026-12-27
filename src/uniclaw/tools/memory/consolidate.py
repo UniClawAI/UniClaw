@@ -2,24 +2,55 @@ import json
 from pathlib import Path
 
 from uniclaw.config import AppConfig
+from uniclaw.context import Scope
 from uniclaw.provider.fallback import achat
 from uniclaw.tools.memory.memory import Memory
-from uniclaw.utils.message import MessageRole
+
+# 注入提示词的已有记忆正文预览长度: 短到不爆上下文, 长到足以判断语义重复
+CONTENT_PREVIEW_CHARS = 120
 
 
-def get_consolidate_system_prompt(root_dir: Path | None = None) -> str:
-    existing_memories = Memory.get_memory_index_preview(root_dir).strip()
-    if existing_memories:
-        existing_memories = (
+def _load_existing_memories(root_dir: Path | None) -> list[Memory]:
+    """加载用户级 + 项目级全部已有记忆。"""
+    memories = Memory.load_all_memories(Scope.USER)
+    if root_dir:
+        memories += Memory.load_all_memories(root_dir)
+    return memories
+
+
+def _format_existing_memories(memories: list[Memory]) -> str:
+    """把已有记忆格式化为带正文预览的列表,供 LLM 判断语义重复。
+
+    只给 name/description 时模型看不到正文, 无法判断"措辞不同但含义相同"
+    —— 去重规则形同虚设; 附上正文前 CONTENT_PREVIEW_CHARS 个字符即可。
+    """
+    lines = []
+    for m in memories:
+        body = " ".join(m.content.split())[:CONTENT_PREVIEW_CHARS]
+        lines.append(f"- [{m.type}/{m.scope_name}] {m.name}: {m.description} | 正文: {body}")
+    return "\n".join(lines)
+
+
+def get_consolidate_system_prompt(
+    root_dir: Path | None = None,
+    existing_memories: list[Memory] | None = None,
+) -> str:
+    if existing_memories is None:
+        existing_memories = _load_existing_memories(root_dir)
+    listing = _format_existing_memories(existing_memories)
+    if listing:
+        existing_memories_text = (
             "\n\n【已永久保存的记忆 - 以下内容绝对不要再次提取】\n"
             "这些记忆已经存储在磁盘上,会自动加载使用。提取与它们相同、相似或包含相同信息的记忆是错误行为。\n"
             "即使措辞不同,只要核心含义一致,就属于重复,必须跳过。\n"
-            "已保存的记忆列表:\n" + existing_memories
+            "已保存的记忆列表:\n" + listing
         )
+    else:
+        existing_memories_text = ""
 
     CONSOLIDATE_SYSTEM_PROMPT = f"""\
     你是一个保守的长期记忆筛选器。你的任务不是总结对话,而是只保存未来多次对话中明显有用、且有证据支持的少量长期记忆。
-    {existing_memories}
+    {existing_memories_text}
 
     核心原则:
     - 默认返回空列表；只有内容通过下面的保存门槛时才提取。
@@ -54,6 +85,10 @@ def get_consolidate_system_prompt(root_dir: Path | None = None) -> str:
 
     输出要求:
     - 最多提取 3 条；不确定时少提取,优先返回 {{"memories": []}}。
+    - **不得产出重复记忆**。逐条自检: 这次返回的每条内容,
+      是否与上方"已保存的记忆"列表中任意一条讲了同一件事、同一条规则或同一段经验?
+      若有,不要提取——换个 name、换种措辞也算重复。本次返回的多条之间同样不得重复。
+      提取前先逐条对照上方正文预览确认。
     - 如果同一段对话里既有普通偏好又有命令/工具失败经验,优先保存失败经验。
     - 如果是修正旧记忆,尽量复用旧记忆的 name,让保存层可以识别冲突并替换/升级。
     - 每条记忆必须能在对话中找到直接证据；如果只能靠推测,丢弃。
@@ -96,7 +131,8 @@ async def consolidate_session(session, config: AppConfig) -> list[Memory]:
         return []
 
     root_dir = config.root_dir
-    system_prompt = get_consolidate_system_prompt(root_dir)
+    existing_memories = _load_existing_memories(root_dir)
+    system_prompt = get_consolidate_system_prompt(root_dir, existing_memories)
 
     from uniclaw.tools.session.session import Session
 
