@@ -29,6 +29,7 @@ from uniclaw.agent import (
     AssistantEvent,
     ToolPreparingEvent,
     ToolStartEvent,
+    ToolStreamEvent,
     ToolEvent,
     EndEvent,
     PermissionRequestEvent,
@@ -1192,6 +1193,9 @@ class TUIApp:
                         f"{agent_prefix}🔧 运行工具 {explain_hint}'{event.name}'...",
                         wait_id=wait_id,
                     )
+            elif isinstance(event, ToolStreamEvent):
+                # TUI 不展示工具流式输出, 忽略即可(工具结束时 ToolEvent 会输出最终结果)
+                pass
             elif isinstance(event, ToolEvent):
                 wait_id = event.tool_call_id
                 self.config.spinner.stop(wait_id=wait_id)
