@@ -86,8 +86,8 @@ def test_auto_review_saves_new_memory(monkeypatch):
     # scope 是 Path 对象（项目根目录）或字符串 "project"
     assert saved_args[0]["scope"] is not None
     assert saved_args[0]["type"] == "feedback"
-    # 10 组 user+assistant = 20 条消息
-    assert task.memory_review_user_count == 20
+    # 计的是真实用户消息数: 10 组 user+assistant 中有 10 条用户发言
+    assert task.memory_review_user_count == 10
 
 
 def test_auto_review_deduplicates_identical_memory(monkeypatch):
@@ -116,4 +116,57 @@ def test_auto_review_deduplicates_identical_memory(monkeypatch):
     # identical 状态的记忆被跳过，返回空列表
     assert saved == []
     # 但 review 计数仍然更新，不会重复触发
-    assert task.memory_review_user_count == 20
+    assert task.memory_review_user_count == 10
+
+
+def test_auto_review_counts_only_real_user_messages(monkeypatch):
+    """计数口径是真实用户发言数, assistant/tool/[system] 注入不计入。"""
+    task = _task_with_user_messages(9)
+    session = task.session
+    # 往会话里塞 assistant/tool/[system] 消息,都不应被当作"用户发言"
+    session.add_message(MessageRole.ASSISTANT, "ok")
+    session.add_message(MessageRole.TOOL, "tool output")
+    session.add_message(
+        MessageRole.USER, "[system](sleep_timer) 已等待 30 秒,请继续工作。"
+    )
+    session.add_message(MessageRole.USER, "[system]目标尚未达成,请继续工作。")
+    # 再补 1 条真实用户发言, 凑满 10 条
+    session.add_message(MessageRole.USER, "user preference 9")
+
+    calls = []
+
+    async def fake_achat(*args, **kwargs):
+        calls.append(1)
+        return _Response('{"memories": []}')
+
+    monkeypatch.setattr("uniclaw.tools.memory.consolidate.achat", fake_achat)
+
+    saved = asyncio.run(auto_review.review_and_save_if_due(_make_config(task)))
+
+    assert saved == []
+    assert len(calls) == 1, "10 条真实用户发言应触发一次回顾"
+    assert task.memory_review_user_count == 10
+
+
+def test_auto_review_skips_when_only_assistant_and_system_messages(monkeypatch):
+    """大量 assistant/系统消息不应提前触发回顾。"""
+    task = _task_with_user_messages(4)
+    session = task.session
+    for _ in range(6):
+        session.add_message(MessageRole.ASSISTANT, "ok")
+        session.add_message(MessageRole.TOOL, "tool output")
+        session.add_message(MessageRole.USER, "[system] 系统提示")
+
+    calls = []
+
+    async def fake_achat(*args, **kwargs):
+        calls.append(1)
+        return _Response('{"memories": []}')
+
+    monkeypatch.setattr("uniclaw.tools.memory.consolidate.achat", fake_achat)
+
+    saved = asyncio.run(auto_review.review_and_save_if_due(_make_config(task)))
+
+    # 只有 4 条真实用户发言, 未达到 10 条间隔
+    assert saved == []
+    assert calls == []
