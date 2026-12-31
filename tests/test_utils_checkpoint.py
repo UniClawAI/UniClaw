@@ -5,6 +5,7 @@ import json
 import shutil
 import time
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -462,18 +463,26 @@ class TestFileAnchor:
             assert idx is not None
 
     async def test_create_checkpoint_no_change_makes_anchor(self, tmp_path):
-        """create_checkpoint 无差异时自动落锚点(而非跳过)。"""
+        """create_checkpoint 无差异时自动落锚点(而非跳过)。
+
+        文件快照模式场景:显式禁用 git 仓库自动初始化(模拟 git 未安装)。
+        """
         import uniclaw.utils.checkpoint as cp
 
         (tmp_path / "a.txt").write_text("V1", encoding="utf-8")
         t1 = int(time.time() * 1000)
-        # 第一次创建 → 真实快照
-        ok = await cp.create_checkpoint(tmp_path, "改", created_at=t1)
-        assert ok is True
-        # 第二次无改动 → 锚点
-        t2 = int(time.time() * 1000) + 1
-        ok = await cp.create_checkpoint(tmp_path, "没改", created_at=t2)
-        assert ok is True
+        with patch(
+            "uniclaw.utils.checkpoint.ensure_git_repo",
+            new_callable=AsyncMock,
+            return_value=False,
+        ):
+            # 第一次创建 → 真实快照
+            ok = await cp.create_checkpoint(tmp_path, "改", created_at=t1)
+            assert ok is True
+            # 第二次无改动 → 锚点
+            t2 = int(time.time() * 1000) + 1
+            ok = await cp.create_checkpoint(tmp_path, "没改", created_at=t2)
+            assert ok is True
         index = cp._load_index(cp._get_checkpoint_dir(tmp_path))
         assert index[0].get("anchor") is True
         assert index[0]["created_at"] == t2
@@ -482,7 +491,10 @@ class TestFileAnchor:
         assert idx == 0
 
     async def test_anchor_then_change_creates_snapshot(self, tmp_path):
-        """锚点之后又有改动 → 建真实快照(不被锚点吞掉)。"""
+        """锚点之后又有改动 → 建真实快照(不被锚点吞掉)。
+
+        文件快照模式场景:显式禁用 git 仓库自动初始化(模拟 git 未安装)。
+        """
         import uniclaw.utils.checkpoint as cp
 
         (tmp_path / "a.txt").write_text("V1", encoding="utf-8")
@@ -494,7 +506,12 @@ class TestFileAnchor:
         # 有改动 → 应建真实快照
         (tmp_path / "a.txt").write_text("V2", encoding="utf-8")
         t3 = t1 + 2
-        ok = await cp.create_checkpoint(tmp_path, "改V2", created_at=t3)
+        with patch(
+            "uniclaw.utils.checkpoint.ensure_git_repo",
+            new_callable=AsyncMock,
+            return_value=False,
+        ):
+            ok = await cp.create_checkpoint(tmp_path, "改V2", created_at=t3)
         assert ok is True
         index = cp._load_index(cp._get_checkpoint_dir(tmp_path))
         assert index[0].get("anchor") is not True  # 最新是真实快照
@@ -555,10 +572,18 @@ class TestFilePopCheckpoint:
 # ── _get_all_files / 特殊文件名(中文、下划线)──────────────────
 
 
+def _init_git_repo(root: Path) -> None:
+    """显式初始化 git 仓库(测试需要走 git ls-files 路径时使用)。"""
+    import subprocess
+
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+
+
 @pytest.mark.skipif(shutil.which("git") is None, reason="git 未安装")
 class TestGetAllFilesSpecialNames:
     async def test_chinese_and_underscore_names_kept(self, tmp_path):
         """中文名与下划线开头文件不应被 git ls-files 转义/忽略。"""
+        _init_git_repo(tmp_path)
         (tmp_path / "正常中文名.txt").write_text("中文内容", encoding="utf-8")
         (tmp_path / "_下划线开头.txt").write_text("下划线中文", encoding="utf-8")
         (tmp_path / "_ascii.txt").write_text("underscore ascii", encoding="utf-8")
@@ -583,6 +608,7 @@ class TestGetAllFilesSpecialNames:
 
     async def test_subdir_root_lists_only_subtree(self, tmp_path):
         """root_dir 为 git 子目录时,列表相对 root_dir 且只含子树。"""
+        _init_git_repo(tmp_path)
         (tmp_path / "top.txt").write_text("top", encoding="utf-8")
         sub = tmp_path / "sub"
         sub.mkdir()
@@ -598,6 +624,7 @@ class TestGetAllFilesSpecialNames:
 class TestCheckpointSpecialNamesRoundTrip:
     async def test_create_restore_chinese_and_underscore(self, tmp_path):
         """快照/恢复必须覆盖中文名与下划线名文件。"""
+        _init_git_repo(tmp_path)
         (tmp_path / "正常中文名.txt").write_text("原始中文内容", encoding="utf-8")
         (tmp_path / "_下划线开头.txt").write_text("原始下划线内容", encoding="utf-8")
         (tmp_path / "_ascii.txt").write_text("original", encoding="utf-8")
@@ -841,3 +868,96 @@ class TestFindCheckpointIndexGit:
         # 新→旧:第一个应是最新的 stash 或锚点,created_at 降序
         cas = [it.get("created_at") for it in items if it.get("created_at") is not None]
         assert cas == sorted(cas, reverse=True), f"created_at 应降序: {cas}"
+
+
+# ── ensure_git_repo / 自动初始化(检查点) ─────────────────────────
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git 未安装")
+class TestEnsureGitRepo:
+    async def test_no_git_installed_returns_false(self, tmp_path):
+        """git 未安装 → 返回 False,不创建 .git(回退文件快照模式)。"""
+        import uniclaw.utils.git as git_mod
+
+        with patch.object(
+            git_mod, "is_git_installed", new_callable=AsyncMock, return_value=False
+        ):
+            assert await git_mod.ensure_git_repo(tmp_path) is False
+        assert not (tmp_path / ".git").exists()
+
+    async def test_init_and_empty_commit(self, tmp_path):
+        """git 已安装 → 自动 init + 空初始 commit,并写入 .UniClaw 排除规则。"""
+        from uniclaw.utils.git import ensure_git_repo, get_git_root, has_git_commit
+
+        (tmp_path / "a.txt").write_text("v0", encoding="utf-8")
+        assert await ensure_git_repo(tmp_path) is True
+        assert (tmp_path / ".git").exists()
+        assert await has_git_commit(tmp_path) is True
+        git_root = await get_git_root(tmp_path)
+        exclude = Path(git_root) / ".git" / "info" / "exclude"
+        content = exclude.read_text(encoding="utf-8")
+        assert ".UniClaw/" in content
+        # 没有 .gitignore 时补齐默认排除规则
+        assert "__pycache__/" in content
+        assert "node_modules/" in content
+
+    async def test_existing_repo_without_commit_gets_initial_commit(self, tmp_path):
+        """已有仓库但无 commit → 补一个空初始 commit(git stash 需要 HEAD)。"""
+        import subprocess
+
+        from uniclaw.utils.git import ensure_git_repo, has_git_commit
+
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        assert await has_git_commit(tmp_path) is False
+        assert await ensure_git_repo(tmp_path) is True
+        assert await has_git_commit(tmp_path) is True
+
+    async def test_existing_repo_with_commit_unchanged(self, tmp_path):
+        """已有 commit 的仓库:不新增 commit。"""
+        import subprocess
+
+        from uniclaw.utils.git import ensure_git_repo
+
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "config", "user.email", "t@t.com"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "config", "user.name", "t"], cwd=tmp_path, check=True)
+        (tmp_path / "a.txt").write_text("v0", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+        subprocess.run(["git", "commit", "-qm", "init"], cwd=tmp_path, check=True)
+        log_before = subprocess.run(
+            ["git", "rev-list", "--count", "HEAD"],
+            cwd=tmp_path, capture_output=True, text=True, check=True,
+        ).stdout.strip()
+
+        assert await ensure_git_repo(tmp_path) is True
+        log_after = subprocess.run(
+            ["git", "rev-list", "--count", "HEAD"],
+            cwd=tmp_path, capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        assert log_after == log_before
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git 未安装")
+class TestCreateCheckpointAutoInit:
+    async def test_create_checkpoint_auto_inits_and_uses_git_mode(self, tmp_path):
+        """非 git 目录 + 已安装 git → create_checkpoint 自动 init 并走 git 模式。"""
+        import uniclaw.utils.checkpoint as cp
+        from uniclaw.utils.git import _run_git
+
+        (tmp_path / "a.txt").write_text("v0", encoding="utf-8")
+        t1 = int(time.time() * 1000)
+        ok = await cp.create_checkpoint(tmp_path, "第一轮", created_at=t1)
+        assert ok is True
+        assert (tmp_path / ".git").exists()
+        # 走 git 模式:stash 里有条目(而非文件快照目录)
+        stash = (await _run_git("git", "stash", "list", cwd=str(tmp_path))).stdout
+        assert "第一轮" in stash
+        # 不应创建文件快照目录
+        assert not (tmp_path / ".UniClaw" / "checkpoints").exists() or not list(
+            (tmp_path / ".UniClaw" / "checkpoints").glob("cp_*")
+        )
+        # 可回退
+        (tmp_path / "a.txt").write_text("AGENT改", encoding="utf-8")
+        ok, msg = await cp.apply_checkpoint(tmp_path, 0)
+        assert ok is True
+        assert (tmp_path / "a.txt").read_text(encoding="utf-8") == "v0"

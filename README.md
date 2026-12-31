@@ -78,7 +78,7 @@
 - 🔌 **MCP 集成**: 支持 Model Context Protocol(mcp 2.x),异步命令管理,连接跨调用自动复用和多模态结果,可连接多种外部工具服务
 - 🌉 **A2A 远程代理**: 支持 Agent2Agent 协议,可调用外部 A2A Agent 或将 UniClaw 暴露为 A2A 端点,实现多 Agent 协作
 - ⏱️ **异步等待**: sleep_timer 工具支持延时唤醒,不阻塞主线程
-- 📸 **Git 检查点**: 自动创建 git stash 检查点,支持一键回滚 AI 的文件编辑,智能处理 .gitignore,不污染 git 历史;非 git 目录的文件快照模式完整支持中文/特殊文件名
+- 📸 **Git 检查点**: 自动创建 git stash 检查点,支持一键回滚 AI 的文件编辑,智能处理 .gitignore,不污染 git 历史;目录不是 git 仓库时,已安装 git 会自动初始化仓库(空初始提交 + 排除规则);未安装 git 时回退文件快照模式,完整支持中文/特殊文件名
 - 📝 **斜杠命令**: 丰富的内置命令系统,支持会话管理、模型切换、任务管理等
 - 📁 **文件补全**: 支持 `@` 命令自动补全文件名,支持多级子目录导航
 - 🔧 **子命令补全**: 斜杠命令支持子命令自动补全,输入空格后显示可用子命令
@@ -649,7 +649,7 @@ UniClaw 提供了丰富的斜杠命令(`/command`),用于管理系统功能和�
 | `/checkpoint <序号>` | 恢复指定检查点(保留) | `/checkpoint 3` |
 | `/undo` | 撤销 AI 的文件编辑,恢复到检查点(保留) | `/undo`、`/undo 2` |
 
-> 💡 检查点在每个 assistant turn 开始前自动创建,支持两种模式：git 仓库使用 `git stash` 实现,非 git 目录自动降级为文件快照模式。智能处理 .gitignore 规则,不污染 git 历史。文件快照模式通过 `git ls-files -z` 按原始字节输出路径,中文/特殊文件名不会被转义而静默漏拷贝。
+> 💡 检查点在每个 assistant turn 开始前自动创建,支持两种模式：git 仓库使用 `git stash` 实现,非 git 目录自动降级为文件快照模式。智能处理 .gitignore 规则,不污染 git 历史。目录不是 git 仓库且系统已安装 git 时,检查点会自动初始化仓库(`git init` + 空初始提交 + `.UniClaw/` 等排除规则写入 `.git/info/exclude`),之后统一走 git 模式。文件快照模式通过 `git ls-files -z` 按原始字节输出路径,中文/特殊文件名不会被转义而静默漏拷贝。
 >
 > 💡 **HEAD 锚点机制**: 工作区无改动时 `git stash` 无法创建条目,改为在 `.git/uniclaw-head-anchors.json` 记录一条轻量锚点(HEAD hash + 时间),保证每个聊天 turn 都有检查点可恢复。stash 条目与 HEAD 锚点统一按时间倒序合并索引(list/pop/apply/diff/delete 均使用同一序号),恢复锚点 = 丢弃所有未提交改动回到 HEAD 干净状态。`stash apply` 带 `--index` 参数还原暂存区状态,失败时自动降级为裸 apply。
 

@@ -110,6 +110,113 @@ async def has_git_commit(root_dir: Path = None) -> bool:
         return False
 
 
+# 自动初始化仓库时,初始空 commit 在用户未配置身份时的占位身份
+_AUTO_INIT_NAME = "UniClaw"
+_AUTO_INIT_EMAIL = "uniclaw@local"
+
+
+async def _git_config_get(key: str, git_root: str) -> str:
+    """读取 git 配置项的值,未配置或读取失败时返回空串。"""
+    try:
+        result = await _run_git("git", "config", "--get", key, cwd=git_root)
+    except (OSError, TimeoutError) as e:
+        logger.debug("读取 git 配置 %s 失败: %s", key, e)
+        return ""
+    if result.returncode != 0:
+        return ""
+    return (result.stdout or "").strip()
+
+
+def _append_exclude_rules(git_root: Path, root_dir: Path) -> None:
+    """向 .git/info/exclude 追加排除规则(不动用户的 .gitignore)。
+
+    自动初始化仓库时调用:排除 .UniClaw/ 应用数据目录;目录没有 .gitignore
+    时再补上默认排除规则(与 _get_all_files 的兜底一致),避免把隐藏文件与
+    依赖目录一并纳入 stash。
+    """
+    rules = [".UniClaw/"]
+    if not (root_dir / ".gitignore").exists():
+        rules += [".*", "__pycache__/", "node_modules/"]
+    exclude = git_root / ".git" / "info" / "exclude"
+    try:
+        existing = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
+        lines = existing.splitlines()
+        missing = [r for r in rules if r not in lines]
+        if not missing:
+            return
+        if existing and not existing.endswith("\n"):
+            existing += "\n"
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        exclude.write_text(
+            existing + "\n".join(missing) + "\n", encoding="utf-8"
+        )
+    except OSError as e:
+        logger.debug("写入 .git/info/exclude 失败: %s", e)
+
+
+async def _create_initial_commit(git_root: str) -> bool:
+    """创建一个空初始 commit —— git stash 需要 HEAD 才能工作。"""
+    args: list[str] = ["git"]
+    # 未配置身份时补占位身份(只作用于这条命令,不写入用户 git 配置)
+    if not await _git_config_get("user.name", git_root):
+        args += ["-c", f"user.name={_AUTO_INIT_NAME}"]
+    if not await _git_config_get("user.email", git_root):
+        args += ["-c", f"user.email={_AUTO_INIT_EMAIL}"]
+    args += [
+        "commit",
+        "--allow-empty",
+        "--no-verify",
+        "--no-gpg-sign",
+        "-m",
+        "UniClaw: 自动初始化仓库(检查点基线)",
+    ]
+    try:
+        result = await _run_git(*args, cwd=git_root)
+    except (OSError, TimeoutError) as e:
+        logger.debug("创建初始 commit 失败: %s", e)
+        return False
+    if result.returncode != 0:
+        logger.debug("创建初始 commit 失败: %s", (result.stderr or "").strip())
+        return False
+    return True
+
+
+async def ensure_git_repo(root_dir: Path) -> bool:
+    """确保 root_dir 处于可用的 git 仓库中(有 commit),供检查点走 git 模式。
+
+    已安装 git 但 root_dir 不在仓库中时自动 git init,并创建一个空初始
+    commit(git stash 需要 HEAD 才能工作),同时把 .UniClaw/ 等排除规则写入
+    .git/info/exclude;已有仓库但尚无 commit 时补一个空初始 commit。
+
+    Args:
+        root_dir: 工作目录路径
+
+    Returns:
+        bool: True 表示存在可用 git 仓库(可执行 git stash 检查点);
+            未安装 git 或初始化失败时返回 False(调用方回退文件快照模式)
+    """
+    git_root = await get_git_root(root_dir)
+    if not git_root:
+        if not await is_git_installed():
+            return False
+        try:
+            result = await _run_git("git", "init", cwd=str(root_dir))
+        except (OSError, TimeoutError) as e:
+            logger.debug("git init 失败: %s", e)
+            return False
+        if result.returncode != 0:
+            logger.debug("git init 失败: %s", (result.stderr or "").strip())
+            return False
+        git_root = await get_git_root(root_dir)
+        if not git_root:
+            return False
+        # 新建的仓库还没有任何提交,写入排除规则避免 stash 收进 .UniClaw 等
+        _append_exclude_rules(Path(git_root), root_dir)
+    if await has_git_commit(root_dir):
+        return True
+    return await _create_initial_commit(git_root)
+
+
 async def create_worktree(base_dir: Path) -> tuple:
     """创建一个临时的 git worktree。
 

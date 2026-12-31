@@ -17,7 +17,7 @@ from uniclaw.context import get_app_dir
 _MS_FACTOR = 1000  # 秒 → 毫秒换算因子
 from uniclaw.utils.git import (
     get_git_root,
-    is_git_installed,
+    ensure_git_repo,
     has_git_commit,
     git_create_checkpoint,
     git_pop_checkpoint,
@@ -115,15 +115,13 @@ async def _get_all_files(root_dir: Path) -> list[str]:
     """获取工作目录下文件列表(相对路径)。
 
     有 git 时使用 git ls-files,否则扫描目录并应用 .gitignore。
+    注意:此处不自动 git init —— 仓库初始化由 create_checkpoint 通过
+    ensure_git_repo 显式完成(空初始化会污染状态且无 commit 无法走 git 模式)。
     """
     from uniclaw.utils.git import _run_git
 
     # 有 git 时使用 git
     git_root = await get_git_root(root_dir)
-    # 没有 git 仓库但安装了 git,自动 init
-    if not git_root and await is_git_installed():
-        await _run_git("git", "init", cwd=str(root_dir))
-        git_root = await get_git_root(root_dir)
     if git_root:
         app_dir_name = get_app_dir(root_dir).name  # ".UniClaw"
         # 基础排除:应用数据目录
@@ -671,6 +669,10 @@ async def create_checkpoint(
     if root_dir is None:
         return True
     if await has_git_commit(root_dir):
+        return await git_create_checkpoint(root_dir, message, created_at)
+    # 没有可用 git 仓库时,安装过 git 就自动初始化(空初始 commit + 排除规则),
+    # 让检查点统一走 git stash 模式;未安装 git 时回退文件快照模式
+    if await ensure_git_repo(root_dir):
         return await git_create_checkpoint(root_dir, message, created_at)
     if not await _file_has_diff(root_dir, 0):
         # 无文件差异:落一条时间锚点,保证该消息时刻可回退

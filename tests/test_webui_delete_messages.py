@@ -63,12 +63,21 @@ def _add_msgs(session: Session, n: int, ts_offset: int = 0):
 
 
 async def _create_checkpoints(root: Path, times: list[int]):
-    """为每个 turn 创建 checkpoint(文件模式需先建文件)。"""
+    """为每个 turn 创建 checkpoint(文件模式需先建文件)。
+
+    显式禁用 git 仓库自动初始化,让测试固定走文件快照模式
+    (否则安装了 git 的环境会自动 init 并切到 git stash 模式)。
+    """
     from uniclaw.utils.checkpoint import create_checkpoint
 
     (root / "a.txt").write_text("v0", encoding="utf-8")
-    for ts in times:
-        await create_checkpoint(root, "轮", created_at=ts)
+    with patch(
+        "uniclaw.utils.checkpoint.ensure_git_repo",
+        new_callable=AsyncMock,
+        return_value=False,
+    ):
+        for ts in times:
+            await create_checkpoint(root, "轮", created_at=ts)
 
 
 class TestDeleteMessagesNoCheckpoint:

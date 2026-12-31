@@ -78,7 +78,7 @@
 - 🔌 **MCP integration**: Model Context Protocol (mcp 2.x) with async command management, shared connection reuse, and multimodal results
 - 🌉 **A2A remote agents**: Agent2Agent protocol — call external A2A agents or expose UniClaw as an A2A endpoint for multi-agent collaboration
 - ⏱️ **Async wait**: The `sleep_timer` tool wakes the agent up later without blocking the main loop
-- 📸 **Git checkpoints**: Automatic git stash checkpoints with one-key rollback of AI file edits; .gitignore-aware and history-pollution-free; the file-snapshot mode in non-git directories fully supports Chinese/special filenames
+- 📸 **Git checkpoints**: Automatic git stash checkpoints with one-key rollback of AI file edits; .gitignore-aware and history-pollution-free; when the directory is not a git repo and git is installed, the repo is auto-initialized (empty initial commit + exclude rules); without git, it falls back to file-snapshot mode, which fully supports Chinese/special filenames
 - 📝 **Slash commands**: A rich built-in command system for session management, model switching, task management, and more
 - 📁 **File completion**: `@` auto-completes filenames with multi-level subdirectory navigation
 - 🔧 **Subcommand completion**: Slash commands autocomplete subcommands — press space to see available ones
@@ -649,7 +649,7 @@ UniClaw ships a rich set of slash commands (`/command`) for managing system feat
 | `/checkpoint <index>` | Restore a checkpoint (keep it) | `/checkpoint 3` |
 | `/undo` | Undo AI file edits by restoring a checkpoint (kept) | `/undo`、`/undo 2` |
 
-> 💡 A checkpoint is created automatically before each assistant turn, with two modes: `git stash` in git repos and an automatic file-snapshot fallback in non-git directories. .gitignore is honored and git history stays clean. The snapshot mode emits paths via `git ls-files -z` as raw bytes, so Chinese/special filenames aren't escaped and silently dropped.
+> 💡 A checkpoint is created automatically before each assistant turn, with two modes: `git stash` in git repos and an automatic file-snapshot fallback in non-git directories. .gitignore is honored and git history stays clean. When the directory is not a git repo and git is installed, checkpoints auto-initialize a repo (`git init` + an empty initial commit + `.UniClaw/` and other exclude rules written to `.git/info/exclude`), after which they run in git mode. The snapshot mode emits paths via `git ls-files -z` as raw bytes, so Chinese/special filenames aren't escaped and silently dropped.
 >
 > 💡 **HEAD anchor mechanism**: when the working tree is clean, `git stash` can't create an entry — UniClaw records a lightweight anchor in `.git/uniclaw-head-anchors.json` (HEAD hash + timestamp) so every chat turn still has a recoverable checkpoint. Stash entries and HEAD anchors merge into one time-descending index (list/pop/apply/diff/delete all use the same ordering); restoring an anchor means discarding all uncommitted changes back to a clean HEAD. `stash apply` uses `--index` to restore the staging state, degrading to a bare `apply` on failure.
 
