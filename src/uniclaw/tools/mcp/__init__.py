@@ -222,6 +222,35 @@ def _format_call_error(
     )
 
 
+# fastmcp 首次导入代价高(Client 是模块 __getattr__ 惰性加载的,连带
+# fastmcp.client → auth → key_value → beartype 整条链路约 1.3s)。导入结果
+# 缓存起来,后续连接只做一次查字典。
+_fastmcp_imported: tuple | None = None
+
+
+def _import_fastmcp():
+    """导入 fastmcp Client 与 transport 类(供 asyncio.to_thread 调用)。
+
+    同步 import 跑在工作线程里,避免首次连接 MCP 时阻塞事件循环。
+    """
+    global _fastmcp_imported
+    if _fastmcp_imported is None:
+        from fastmcp import Client
+        from fastmcp.client.transports import (
+            SSETransport,
+            StdioTransport,
+            StreamableHttpTransport,
+        )
+
+        _fastmcp_imported = (
+            Client,
+            SSETransport,
+            StdioTransport,
+            StreamableHttpTransport,
+        )
+    return _fastmcp_imported
+
+
 @asynccontextmanager
 async def _connect_mcp(connection: dict):
     """根据 transport 类型建立 MCP 连接,统一 yield 已初始化的 ClientSession。
@@ -232,11 +261,8 @@ async def _connect_mcp(connection: dict):
     sse / streamable_http 用 fastmcp transport,并通过 httpx_client_factory
     注入超时与代理(与旧实现语义一致)。
     """
-    from fastmcp import Client
-    from fastmcp.client.transports import (
-        SSETransport,
-        StdioTransport,
-        StreamableHttpTransport,
+    Client, SSETransport, StdioTransport, StreamableHttpTransport = (
+        await asyncio.to_thread(_import_fastmcp)
     )
 
     transport = connection.get("transport", "stdio")

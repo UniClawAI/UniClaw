@@ -63,10 +63,20 @@ def main():
         except Exception as e:
             logger.debug("预加载 OpenAI SDK 模块失败: %s", e)
 
-    # 后台预加载 MCP 模块,避免首次使用 MCP 工具时同步 import 阻塞事件循环
+    # 后台预加载 MCP 模块,避免首次使用 MCP 工具时同步 import 阻塞事件循环。
+    # 注意: fastmcp 的 Client 是模块 __getattr__ 惰性加载的,只 import fastmcp
+    # 不能预热其内部链路(fastmcp.client → auth → key_value → beartype,首次
+    # 约 1.3s),必须显式取到 Client 与 transports 才算真正预热。
     def _preload_mcp():
         try:
             import mcp  # noqa: F401
+            from mcp import ClientSession  # noqa: F401
+            from fastmcp import Client  # noqa: F401
+            from fastmcp.client.transports import (  # noqa: F401
+                SSETransport,
+                StdioTransport,
+                StreamableHttpTransport,
+            )
         except Exception as e:
             logger.debug("预加载 MCP 模块失败: %s", e)
 
